@@ -59,7 +59,7 @@ inline Value preferences(const DaemonConfig& cfg) {
     copy("input", {"rotaryInvert","rotaryStep","actionShort","actionLong","remoteShort",
         "remoteLong","remoteDouble","remoteLeftLong","remoteRightLong","remoteBackLong","remotePlayDouble"});
     copy("assistant", {"name","wakePhrase","voiceName","quickCommands","kwsKeywords",
-        "kwsThreshold","kwsScore","chimeEnabled","echoGuard","freeBargeIn","quietWhisperReply",
+        "kwsThreshold","kwsScore","chimeEnabled","echoGuard","voiceBargeInMode","freeBargeIn","openaiVoice","quietWhisperReply",
         "speakerRecognition","preRollMs","followUpSec","maxSessionSec","vadSilenceMs"});
     out["night"] = all["night"];
     out["ledScreen"]["pixelFrames"] = Value::make_str(cfg.led_screen.pixel_frames);
@@ -94,6 +94,16 @@ inline bool restore(const Value& file, DaemonConfig& candidate, Hash hash) {
     auto next = candidate;
     next.from_json(*data);
     auto expected = preferences(next);
+    // Upstream v1 backups only have freeBargeIn. Compare the legacy field
+    // without enabling full speech interruption on import.
+    if (const auto* ast=data->get("assistant"); ast && ast->is_obj()) {
+        if (!ast->get("openaiVoice")) expected["assistant"].obj_val.erase("openaiVoice");
+        if (!ast->get("voiceBargeInMode")) {
+            expected["assistant"].obj_val.erase("voiceBargeInMode");
+            if (const auto* flag=ast->get("freeBargeIn"); flag && flag->is_bool())
+                expected["assistant"]["freeBargeIn"]=*flag;
+        }
+    }
     // Backups before 1.7.1 have no face group. Keep the existing face in that case.
     const auto* screen = data->get("ledScreen");
     if (screen && !screen->get("faceStyle")) {

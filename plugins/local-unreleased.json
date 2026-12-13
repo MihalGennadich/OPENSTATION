@@ -1,0 +1,12 @@
+{
+  "description": "Local source packages only. Not a published/downloadable plugin catalog.",
+  "plugins": [
+    {
+      "id": "music-assistant",
+      "version": "1.9.1",
+      "status": "unreleased",
+      "manifestPath": "music-assistant/plugin.json",
+      "reason": "Local integration has no verified published URL/hash."
+    }
+  ]
+}

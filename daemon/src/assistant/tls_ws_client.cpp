@@ -33,9 +33,19 @@ namespace {
 
 constexpr int64_t kMinValidUnixSec = 1735689600LL; // 2025-01-01 UTC
 constexpr size_t kMaxWsPayloadBytes = 16U * 1024U * 1024U;
+constexpr size_t kMaxCloseReasonBytes = 200;
+constexpr size_t kMaxUpgradeBodyPrefixBytes = 1024;
+constexpr size_t kMaxUpgradeBodyFetchBytes = 2048;
+constexpr int kUpgradeBodyFetchBudgetMs = 500;
 
 std::once_flag g_psa_once;
 bool g_psa_ok = false;
+
+int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 bool ensure_psa_initialized() {
     std::call_once(g_psa_once, []() {
@@ -239,6 +249,64 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
+// Close-frame reason (payload[2:]) reduced to printable characters and at most 200 bytes.
+// Control bytes and DEL are dropped; UTF-8 sequences are never cut in half by the truncation.
+std::string printable_close_reason(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min(raw.size(), kMaxCloseReasonBytes));
+    for (char c : raw) {
+        if (out.size() >= kMaxCloseReasonBytes) break;
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7F) continue;
+        out.push_back(c);
+    }
+    if (out.size() >= kMaxCloseReasonBytes) {
+        // Truncated: drop the tail of an unfinished multi-byte sequence
+        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
+        if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0xC0) out.pop_back();
+    }
+    return out;
+}
+
+// 3-digit status code after "HTTP/1.1 " or "HTTP/1.0 " (or after the first space of any other
+// version token); 0 when the line does not carry one.
+int parse_http_status_code(const std::string& status_line) {
+    size_t pos = 0;
+    if (status_line.compare(0, 9, "HTTP/1.1 ") == 0 || status_line.compare(0, 9, "HTTP/1.0 ") == 0) {
+        pos = 9;
+    } else {
+        pos = status_line.find(' ');
+        if (pos == std::string::npos) return 0;
+        ++pos;
+    }
+    if (status_line.size() < pos + 3) return 0;
+    int code = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        const char c = status_line[pos + i];
+        if (c < '0' || c > '9') return 0;
+        code = code * 10 + (c - '0');
+    }
+    return code;
+}
+
+// Content-Length of a header block (lines separated by CRLF), or -1 when absent or malformed.
+int64_t parse_content_length(const std::string& header_block) {
+    const std::string lower = to_lower_ascii(header_block);
+    static const char* kName = "\ncontent-length:";
+    size_t pos = lower.find(kName);
+    if (pos == std::string::npos) return -1;
+    pos += strlen(kName);
+    while (pos < lower.size() && (lower[pos] == ' ' || lower[pos] == '\t')) pos++;
+    int64_t value = 0;
+    const size_t digits_start = pos;
+    while (pos < lower.size() && lower[pos] >= '0' && lower[pos] <= '9') {
+        value = value * 10 + (lower[pos] - '0');
+        if (value > 1024LL * 1024LL * 1024LL) return -1; // absurd, treat as unknown
+        pos++;
+    }
+    return (pos == digits_start) ? -1 : value;
+}
+
 } // namespace
 
 bool ensure_sntp_time(int timeout_ms) {
@@ -339,10 +407,25 @@ bool TlsWsClient::connect(const std::string& host,
                           std::string& err_out,
                           int timeout_ms,
                           const std::string& connect_host_override,
-                          bool tls_probe_only) {
+                          bool tls_probe_only,
+                          const std::vector<std::pair<std::string, std::string>>& extra_headers,
+                          WsUpgradeInfo* upgrade_info,
+                          bool fetch_error_body) {
     close();
     std::lock_guard<std::mutex> lk(state_mu_);
     abort_req_.store(false);
+
+    ping_count_.store(0);
+    last_ping_ms_.store(0);
+    if (upgrade_info != nullptr) *upgrade_info = WsUpgradeInfo{};
+
+    // Reject malformed extra headers before touching the network (no CR/LF injection, no log of values)
+    for (const auto& hdr : extra_headers) {
+        if (!valid_ws_header_name(hdr.first) || !valid_ws_header_value(hdr.second)) {
+            err_out = "invalid header";
+            return false;
+        }
+    }
 
     if (!ensure_psa_initialized()) {
         err_out = "PSA crypto init failed";
@@ -494,14 +577,7 @@ bool TlsWsClient::connect(const std::string& host,
     mbedtls_ctr_drbg_random(&ctr_drbg_, key_raw, sizeof(key_raw));
     std::string ws_key = b64::encode(key_raw, sizeof(key_raw));
 
-    std::string req =
-        "GET " + path_with_query + " HTTP/1.1\r\n"
-        "Host: " + host + ":" + std::to_string(port) + "\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: " + ws_key + "\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        "User-Agent: OpenStationMax/1.0\r\n\r\n";
+    std::string req = build_upgrade_request(host, port, path_with_query, ws_key, extra_headers);
 
     if (!tls_write_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), timeout_ms)) {
         err_out = "Failed to send WebSocket upgrade request";
@@ -551,8 +627,37 @@ bool TlsWsClient::connect(const std::string& host,
     size_t first_nl = header_block.find("\r\n");
     std::string status_line = (first_nl == std::string::npos) ? header_block : header_block.substr(0, first_nl);
     if (status_line.find(" 101 ") == std::string::npos) {
-        std::string extra = hdrs.substr(hdr_end + 4, std::min<size_t>(256, hdrs.size() - hdr_end - 4));
+        const size_t body_have = hdrs.size() - hdr_end - 4;
+        std::string extra = hdrs.substr(hdr_end + 4, std::min<size_t>(256, body_have));
         err_out = "HTTP upgrade rejected: " + status_line + (extra.empty() ? "" : (" | " + extra));
+        if (upgrade_info != nullptr) {
+            upgrade_info->status = parse_http_status_code(status_line);
+            upgrade_info->status_line = status_line;
+            // Body bytes that arrived together with the headers; the drain below may extend it up to 2048
+            const size_t prefix_cap = fetch_error_body ? kMaxUpgradeBodyFetchBytes : kMaxUpgradeBodyPrefixBytes;
+            upgrade_info->body_prefix = hdrs.substr(hdr_end + 4, std::min(prefix_cap, body_have));
+            if (fetch_error_body) {
+                // Bounded drain of the error body (the server explains the rejection here, e.g. as JSON).
+                // Stops at Content-Length, 2048 bytes, 500 ms, peer close or a read error.
+                // Must run before cleanup_tls() tears the session down.
+                const int64_t content_length = parse_content_length(header_block);
+                size_t body_total = body_have;
+                const int64_t body_deadline = steady_now_ms() + kUpgradeBodyFetchBudgetMs;
+                uint8_t tmp[1024];
+                while (!abort_req_.load() && body_total < kMaxUpgradeBodyFetchBytes &&
+                       (content_length < 0 || static_cast<int64_t>(body_total) < content_length)) {
+                    const int rem = static_cast<int>(body_deadline - steady_now_ms());
+                    if (rem <= 0) break;
+                    int rerr = 0;
+                    const int n = tls_read_some(tmp, sizeof(tmp), rem, rerr);
+                    if (n <= 0) break; // timeout, peer close or read error: keep what we have
+                    body_total += static_cast<size_t>(n);
+                    const size_t room = kMaxUpgradeBodyFetchBytes - upgrade_info->body_prefix.size();
+                    upgrade_info->body_prefix.append(reinterpret_cast<const char*>(tmp),
+                                                     std::min(room, static_cast<size_t>(n)));
+                }
+            }
+        }
         cleanup_tls();
         return false;
     }
@@ -783,8 +888,11 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
         if (opcode == 0x08 && out.payload.size() >= 2) {
             out.close_code = (static_cast<uint16_t>(static_cast<uint8_t>(out.payload[0])) << 8) |
                              static_cast<uint8_t>(out.payload[1]);
+            // Reason text follows the 2-byte status code
+            out.close_reason = (out.payload.size() > 2) ? printable_close_reason(out.payload.substr(2)) : std::string();
         } else {
             out.close_code = 0;
+            out.close_reason.clear();
         }
         complete_msg = true;
         return true;
@@ -804,6 +912,7 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
             out.opcode = frag_opcode_;
             out.payload = std::move(frag_acc_);
             out.close_code = 0;
+            out.close_reason.clear();
             frag_acc_.clear();
             in_fragment_ = false;
             complete_msg = true;
@@ -821,6 +930,7 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
     out.opcode = opcode;
     out.payload = std::move(body);
     out.close_code = 0;
+    out.close_reason.clear();
     complete_msg = true;
     return true;
 }
@@ -839,9 +949,12 @@ WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& 
         if (try_pop_ws_frame(complete, out, proto_err)) {
             if (complete) {
                 if (out.opcode == 0x09) {
+                    // Count the ping before answering so a failed pong still counts as server activity
+                    ping_count_.fetch_add(1);
+                    last_ping_ms_.store(steady_now_ms());
                     if (!send_pong(out.payload)) {
                         connected_.store(false);
-                        err_out = "failed to send WebSocket pong";
+                        err_out = "WebSocket pong send failed";
                         return WsRecvStatus::Error;
                     }
                     continue;

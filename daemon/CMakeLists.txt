@@ -13,7 +13,7 @@ endif()
 option(OPENSTATION_BUILD_TESTS "Build daemon unit tests and register with CTest" ${_default_build_tests})
 option(OPENSTATION_ENABLE_SANITIZERS "Enable ASan + UBSan on unit tests" OFF)
 
-# Static MbedTLS 3.6.7 for TLS/WSS Gemini Live client & HTTP client
+# Static MbedTLS 3.6.7 for TLS/WSS voice clients (Gemini Live, OpenAI Realtime) and HTTP
 set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "" FORCE)
@@ -51,6 +51,9 @@ if(ANDROID)
         src/hw/audio_engine.cpp
         src/assistant/tls_ws_client.cpp
         src/assistant/proxy_selector.cpp
+        src/assistant/assistant_catalog.cpp
+        src/assistant/gemini_live_parser.cpp
+        src/assistant/openai_realtime.cpp
         src/assistant/wake_word.cpp
         src/assistant/offline_asr.cpp
         src/assistant/dictation_manager.cpp
@@ -66,6 +69,7 @@ if(ANDROID)
         src/net/internet_radio.cpp
         src/net/spotify_music.cpp
         src/net/web_tools.cpp
+        src/net/grounded_search.cpp
         src/zigbee/zigbee_manager.cpp
         src/ota/ota_manager.cpp
         src/plugins/plugin_manager.cpp
@@ -155,6 +159,18 @@ if(OPENSTATION_BUILD_TESTS)
     endfunction()
 
     set(OPENSTATION_HEADER_ONLY_TESTS
+        volume_command_test
+        conversation_context_test
+        wake_interrupt_policy_test
+        wake_recovery_test
+        music_speech_gate_test
+        music_router_test
+        music_reply_policy_test
+        ws_extra_headers_test
+        resampler_16_24_test
+        assistant_voices_test
+        barge_onset_buffer_test
+        audio_engine_policy_test
         aec_filter_test
         alsa_card_discovery_test
         alarm_schedule_test
@@ -203,6 +219,25 @@ if(OPENSTATION_BUILD_TESTS)
     foreach(t IN LISTS OPENSTATION_HEADER_ONLY_TESTS)
         openstation_add_test(${t} tests/${t}.cpp)
     endforeach()
+
+    openstation_add_test(grounded_search_test tests/grounded_search_test.cpp src/net/grounded_search.cpp)
+    openstation_add_test(short_music_command_test tests/short_music_command_test.cpp
+        src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
+    openstation_add_test(live_event_gemini_parser_test tests/live_event_gemini_parser_test.cpp
+        src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
+    openstation_add_test(openai_realtime_test tests/openai_realtime_test.cpp src/assistant/openai_realtime.cpp)
+    openstation_add_test(golden_setup tests/tools/dump_legacy_setup.cpp src/assistant/assistant_catalog.cpp)
+    set_tests_properties(golden_setup PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    find_program(OPENSTATION_NODE_EXECUTABLE NAMES node nodejs)
+    if(OPENSTATION_NODE_EXECUTABLE)
+        add_test(NAME web_search_sources_test
+            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/web_search_sources_test.cjs")
+        set_tests_properties(web_search_sources_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+        add_test(NAME plugin_install_ui_test
+            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/plugin_install_ui_test.cjs")
+        set_tests_properties(plugin_install_ui_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    endif()
+
 
     openstation_add_test(room_measurement_test tests/room_measurement_test.cpp)
     openstation_add_test(stability_test
@@ -267,6 +302,10 @@ if(OPENSTATION_BUILD_TESTS)
             src/net/http_client.cpp
         )
         target_link_libraries(plugin_manager_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(plugin_install_regression_test
+            tests/plugin_install_regression_test.cpp src/plugins/plugin_manager.cpp src/net/http_client.cpp)
+        target_link_libraries(plugin_install_regression_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
         openstation_add_test(plugin_host_test
             tests/plugin_host_test.cpp

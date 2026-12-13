@@ -209,6 +209,7 @@
             </div>
           </div>
         </div>
+        <div class="card" id="musicPlugin" hidden></div>
         <iframe id="musicSpotify" title="Плеер и каталог Spotify" hidden></iframe>
         <div id="musicRadio" hidden>
           <div class="card radio-card">
@@ -577,6 +578,7 @@
             </div>
 
             <h3>История общения</h3>
+            <div class="dialog-box" id="searchSources" hidden aria-live="polite"></div>
             <div class="alice-live-box" id="aliceLiveBox" style="display:none;">
               <div class="live-line user" id="aliceLiveUser"></div>
               <div class="live-line model" id="aliceLiveModel"></div>
@@ -657,6 +659,7 @@
 
           <div class="card">
             <h2 id="astSettingsTitle">Настройки Алисы</h2>
+            <div class="hint">Поиск использует OpenAI, если указан его ключ. Без него — Google с ключом Gemini. Доступность зависит от квоты поискового сервиса.</div>
             <div class="form-row">
               <label for="astName">Имя и слово активации</label>
               <div class="input-send-row">
@@ -751,19 +754,22 @@
             <div class="hint" id="aliceTestResult" style="margin-top:6px;"></div>
 
             <details class="adv-details">
-              <summary>Инженерные параметры Gemini Live</summary>
+              <summary>Инженерные параметры ассистента</summary>
               <div class="adv-details-body">
                 <div class="form-row toggle-row">
                   <label>Включить Алису</label>
                   <input type="checkbox" id="astEnabled" checked />
                 </div>
 
+                <!-- The key field is shared by both backends; app.js sets its label and
+                     placeholder from assistant.providers[] of the active provider. -->
                 <div class="form-row">
-                  <label>Gemini API Key</label>
+                  <label for="astApiKey" id="astApiKeyLabel">Gemini API Key</label>
                   <div class="input-send-row">
                     <input type="password" id="astApiKey" placeholder="AIza... или AQ.Ab8..." autocomplete="off" />
                     <button class="btn btn-sm" id="btnToggleKeyVis" type="button">Показать</button>
                   </div>
+                  <span id="astOpenAiWarning" class="hint warn" hidden style="margin-top:4px; color:#fde68a;"></span>
                 </div>
 
                 <div class="form-row">
@@ -813,24 +819,55 @@
 
                 <div class="grid-2-tight">
                   <div class="form-row">
-                    <label>Режим ассистента</label>
+                    <label for="astMode">Режим ассистента</label>
                     <select id="astMode">
                       <option value="gemini">Встроенный ассистент</option>
+                      <option value="openai">ChatGPT (OpenAI Realtime)</option>
                       <option value="wyoming">Home Assistant (Wyoming)</option>
                       <option value="off">Выкл</option>
                     </select>
+                    <div class="hint" id="astModeHint" hidden>Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing.</div>
                   </div>
                   <div class="form-row">
-                    <label>Модель Gemini Live (фиксирована)</label>
-                    <input type="text" id="astModel" value="gemini-3.8-live" readonly disabled />
-                    <div class="hint">Зафиксирована для стабильной работы голосовой сессии.</div>
+                    <label for="astModel" id="astModelLabel">Модель Gemini Live</label>
+                    <input type="text" id="astModel" value="gemini-3.8-live" />
+                    <div class="hint" id="astModelHint">Идентификатор модели Gemini Live; доступность зависит от выбранного API.</div>
                   </div>
                 </div>
 
-                <div class="form-row">
-                  <label>Соединение с Gemini</label>
-                  <input type="text" id="astProxyHost" placeholder="smart-auto" value="smart-auto" />
-                  <div class="hint">smart-auto — автоматический выбор адреса через Smart DNS. Можно указать свой сервер; пустое поле отключает запасной маршрут.</div>
+                <!-- Blocks marked data-provider are shown by app.js only for the active
+                     backend (gemini | openai). -->
+                <div data-provider="openai" style="display:none;">
+                  <div class="form-row">
+                    <label for="astOpenAiModel">Выбрать модель</label>
+                    <select id="astOpenAiModel">
+                      <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini</option>
+                      <option value="gpt-realtime-2.1">gpt-realtime-2.1</option>
+                    </select>
+                    <div class="hint">Подставляет имя модели в поле «Модель OpenAI Realtime» выше; свою модель можно ввести туда вручную. Список моделей приходит от станции.</div>
+                  </div>
+                  <div class="form-row toggle-row">
+                    <div>
+                      <label for="astOpenAiTranscription">Транскрипция реплик</label>
+                      <div class="hint">Текст вашей речи и ответа в истории диалога. Отключите, чтобы не тратить токены на расшифровку.</div>
+                    </div>
+                    <input type="checkbox" id="astOpenAiTranscription" checked />
+                  </div>
+                  <!-- Hidden until the daemon reports providers[].routeSupported === true:
+                       otherwise the user would configure a relay the daemon ignores. -->
+                  <div class="form-row" id="astOpenAiProxyRow" style="display:none;">
+                    <label for="astOpenAiProxyHost" id="astOpenAiProxyLabel">Соединение с OpenAI (свой SNI-прокси)</label>
+                    <input type="text" id="astOpenAiProxyHost" placeholder="host:port" value="" autocomplete="off" />
+                    <div class="hint" id="astOpenAiProxyHint"></div>
+                  </div>
+                </div>
+
+                <div data-provider="gemini">
+                  <div class="form-row">
+                    <label for="astProxyHost" id="astProxyLabel">Соединение с Gemini</label>
+                    <input type="text" id="astProxyHost" placeholder="smart-auto" value="smart-auto" />
+                    <div class="hint">smart-auto — автоматический выбор адреса через Smart DNS. Можно указать свой сервер; пустое поле отключает запасной маршрут.</div>
+                  </div>
                 </div>
 
                 <div class="grid-2-tight">
@@ -848,21 +885,25 @@
                   <div class="form-row toggle-row">
                     <div>
                       <label for="astEchoGuard">Защита от эха</label>
-                      <div class="hint">Не отправляет звук с микрофонов во время ответа станции.</div>
+                      <div class="hint">Подавляет эхо ответа станции; способ перебивания выбирается отдельно.</div>
                     </div>
                     <input type="checkbox" id="astEchoGuard" checked />
                   </div>
-                  <div class="form-row toggle-row">
-                    <div>
-                      <label for="astFreeBargeIn">Перебивание без «Алисы» (бэта)</label>
-                      <div class="hint">Прерывать ответ фразой без обращения. При высокой громкости или у стены возможны ложные срабатывания.</div>
-                    </div>
-                    <input type="checkbox" id="astFreeBargeIn" />
+                  <div class="form-row">
+                    <label for="astVoiceBargeIn">Голосовое перебивание агента</label>
+                    <select id="astVoiceBargeIn" aria-describedby="astVoiceBargeInHint">
+                      <option value="full">Полное</option>
+                      <option value="commands" selected>По командам</option>
+                      <option value="off">Выкл.</option>
+                    </select>
+                    <div class="hint" id="astVoiceBargeInHint" aria-live="polite">Обращение по выбранному имени прерывает ответ; имя + «стоп» завершает диалог. Произвольная речь ответ не прерывает.</div>
                   </div>
-                </div>
-                <div class="form-row toggle-row">
-                  <label>Поиск Google (платный тариф)</label>
-                  <input type="checkbox" id="astSearch" />
+                  <div data-provider="gemini">
+                    <div class="form-row toggle-row">
+                      <label>Поиск Google (платный тариф)</label>
+                      <input type="checkbox" id="astSearch" />
+                    </div>
+                  </div>
                 </div>
               </div>
             </details>
@@ -1594,7 +1635,7 @@
             </div>
             <div class="btn-row" style="margin-top:0; align-items:center;">
               <span class="badge" id="plDspQuickBadge">DSP: загрузка...</span>
-              <button class="btn btn-sm" id="btnPluginImportOpen" type="button">+ Локальный JSON</button>
+              <button class="btn btn-sm" id="btnPluginImportOpen" type="button">+ Добавить плагин</button>
             </div>
           </div>
         </div>
@@ -1760,10 +1801,10 @@
               </div>
               <div class="wiz-sprite-copy">
                 <div class="wiz-sprite-title">Голосовой ассистент «<span class="js-ast-name">Алиса</span>»</div>
-                <div class="wiz-sprite-sub">ИИ Gemini Live с быстрым пробуждением по голосу и доступом к командам ТВ.</div>
+                <div class="wiz-sprite-sub">Выберите встроенного ассистента или ChatGPT (OpenAI Realtime). Для местных команд доступен встроенный ассистент.</div>
               </div>
             </div>
-            <div class="status-banner" id="wizGeminiBanner">Для местных команд ключ не нужен. Для ответов Gemini добавьте ключ из Google AI Studio.</div>
+            <div class="status-banner" id="wizGeminiBanner">Для местных команд ключ не нужен. Для прямого диалога с Gemini Live или ChatGPT укажите ключ выбранного сервиса.</div>
             <div class="form-row">
               <label for="wizName">Имя и слово активации</label>
               <input type="text" id="wizName" maxlength="32" placeholder="Алиса" value="Алиса" />
@@ -1783,15 +1824,26 @@
               <div class="hint">Только одно слово одновременно; доступно для имени «Алиса».</div>
             </div>
             <div class="form-row">
-              <label>Gemini API Key</label>
+              <label for="wizProvider">Бэкенд ассистента</label>
+              <select id="wizProvider">
+                <option value="gemini">Встроенный ассистент (включая Gemini Live)</option>
+                <option value="openai">ChatGPT (OpenAI Realtime)</option>
+              </select>
+              <div class="hint" id="wizProviderHint" hidden>Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing.</div>
+            </div>
+            <!-- The key field is shared by both backends; app.js sets its label and
+                 placeholder from assistant.providers[] of the selected provider. -->
+            <div class="form-row">
+              <label for="wizApiKey" id="wizApiKeyLabel">Gemini API Key</label>
               <div class="input-send-row">
                 <input type="password" id="wizApiKey" placeholder="AIza... или AQ.Ab8..." autocomplete="off" />
                 <button class="btn btn-sm" id="btnWizToggleKey" type="button">Показать</button>
               </div>
+              <span id="wizOpenAiWarning" class="hint warn" hidden style="margin-top:4px; color:#fde68a;"></span>
             </div>
             <div class="grid-2-tight">
-              <div class="form-row">
-                <label>Соединение с Gemini</label>
+              <div class="form-row" data-provider="gemini">
+                <label for="wizProxyHost" id="wizProxyLabel">Соединение с Gemini</label>
                 <input type="text" id="wizProxyHost" placeholder="smart-auto" value="smart-auto" />
                 <div class="hint">smart-auto — автоматический выбор адреса.</div>
               </div>
@@ -2122,9 +2174,9 @@
           <div class="wiz-title-group">
             <div>
               <div class="wiz-title-row">
-                <h2>Установить локальный плагин (JSON)</h2>
+                <h2>Установить плагин</h2>
               </div>
-              <div class="sub">Автономная установка собственного модуля без внешних каталогов</div>
+              <div class="sub">Установка по ссылке или из локального описания</div>
             </div>
           </div>
           <div class="wizard-header-actions">
@@ -2133,13 +2185,22 @@
         </div>
         <div class="pl-modal-body">
           <div class="form-row">
-            <label>Манифест <code>plugin.json</code></label>
+            <label for="plManifestUrlInput">Ссылка на плагин</label>
+            <input id="plManifestUrlInput" type="url" inputmode="url" autocomplete="off" placeholder="https://example.org/music-assistant/plugin.json" style="width:100%;" />
+            <div class="hint">Адрес файла plugin.json. Файлы плагина загрузятся вместе с ним; настройки сохранятся при обновлении.</div>
+            <button class="btn btn-accent" id="btnPlInstallUrl" type="button">Установить по ссылке</button>
+          </div>
+          <details>
+            <summary>Локальный JSON без дополнительных файлов</summary>
+          <div class="form-row">
+            <label for="plCustomJsonInput">Манифест <code>plugin.json</code></label>
             <textarea id="plCustomJsonInput" rows="10" style="width:100%; font-family:monospace; font-size:0.8rem;" placeholder='{"schemaVersion":2,"id":"my-plugin","name":"Мой модуль","version":"1.0.0","author":"Local","category":"Система","description":"Описание модуля","tools":[],"actions":[]}'></textarea>
           </div>
+          <button class="btn btn-sm" id="btnPlInstallJson" type="button">Установить JSON</button>
+          </details>
         </div>
         <div class="wizard-footer">
           <button class="btn btn-sm" id="btnPlImportCloseFoot" type="button">Закрыть</button>
-          <button class="btn btn-accent" id="btnPlInstallJson" type="button">Установить плагин</button>
         </div>
       </div>
     </div>

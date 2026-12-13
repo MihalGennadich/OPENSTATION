@@ -154,6 +154,31 @@ class MainActivity : Activity() {
     )
 
     private val handler = Handler(Looper.getMainLooper())
+    private var hdmiRenderAllowed = true
+    private val hdmiRenderMonitor by lazy {
+        HdmiRenderMonitor(this, handler, ::applyHdmiRendering)
+    }
+
+    private fun applyHdmiRendering(allowed: Boolean) {
+        hdmiRenderAllowed = allowed
+        rootFrame.visibility = if (allowed) View.VISIBLE else View.INVISIBLE
+        AnimatedSpriteHelper.syncAll(windowActive = allowed)
+        heroOrbView.setAnimationEnabled(allowed && heroOrbView.alpha > 0.01f && !screensaverOverlay.isOpen)
+        handler.removeCallbacks(widgetEqTickRunnable)
+        if (allowed) {
+            screensaverOverlay.onHostResume()
+            updateClock(force = true)
+            refreshMusicSnapshotFromService()
+            renderOrbAssistantUi()
+            handler.post(widgetEqTickRunnable)
+            scheduleScreensaver()
+        } else {
+            screensaverOverlay.onHostPause()
+            handler.removeCallbacks(saverIdleRunnable)
+        }
+        android.util.Log.i("HdmiRender", "Main UI rendering=" + allowed)
+    }
+
     private val saverIdleRunnable = Runnable {
         if (::screensaverOverlay.isInitialized && !screensaverOverlay.isOpen) {
             if (appsDrawerOpen || homeCustomOpen || appContextOpen || appInfoOpen ||
@@ -165,11 +190,13 @@ class MainActivity : Activity() {
 
     private fun scheduleScreensaver() {
         handler.removeCallbacks(saverIdleRunnable)
+        if (!hdmiRenderAllowed) return
         val minutes = getSharedPreferences("openstation_ui", MODE_PRIVATE).getInt("screensaver_idle_minutes", ScreensaverIdlePolicy.DEFAULT_MINUTES)
         ScreensaverIdlePolicy.delayMillis(minutes)?.let { handler.postDelayed(saverIdleRunnable, it) }
     }
 
     private fun openScreensaver() {
+        if (!hdmiRenderAllowed) return
         val now = java.util.Date()
         screensaverOverlay.updateClockAndWeather(timeFmt.format(now), fullDateFmt.format(now), null)
         screensaverOverlay.updateMusic(latestMusicSnap, (ivHomeCover.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap)
@@ -306,6 +333,11 @@ class MainActivity : Activity() {
     private var assistantWakePhraseState = "alisa"
     private var assistantWakeAvailablePhrases: Set<String> = emptySet()
     private var assistantVoiceState = "Aoede"
+    /** Active backend ("gemini" / "openai"): selects the voice/key config keys. */
+    private var assistantProviderState = AssistantPersonalities.PROVIDER_GEMINI
+    /** `assistant.voices[]` of the last status (empty = daemon published no catalogue). */
+    private var assistantVoiceOptions: List<VoiceOption> = emptyList()
+    private var assistantVoiceGenderState = ""
     private var assistantPromptState = ""
     private var lastTimersJson: JSONArray? = null
     private var lastAlarmsJson: JSONArray? = null
@@ -313,7 +345,7 @@ class MainActivity : Activity() {
     private var lastTimersFetchedMs: Long = 0L
     private var timersScreenRef: TimersScreen? = null
     private var astEchoGuardState = true
-    private var astFreeBargeInState = false
+    private var astVoiceBargeInMode = "commands"
     private var remoteShortState = "assistant"
     private var remoteDoubleState = "play_pause"
     private var remoteLongState = "next"
@@ -438,6 +470,7 @@ class MainActivity : Activity() {
 
     private val widgetEqTickRunnable = object : Runnable {
         override fun run() {
+            if (!hdmiRenderAllowed) return
             if (::eqWidgetController.isInitialized && eqWidgetController.rootCard.visibility == View.VISIBLE && currentPage == 0) {
                 val live = LiveOrbState.musicPlaying || LiveOrbState.assistantState != "idle"
                 eqWidgetController.updateLiveSpectrum(LiveOrbState.rawBands, live)
@@ -567,9 +600,11 @@ class MainActivity : Activity() {
         handler.post(clockRunnable)
         handler.post(pollRunnable)
         handler.post(widgetEqTickRunnable)
+        hdmiRenderMonitor.start()
     }
 
     override fun onPause() {
+        hdmiRenderMonitor.stop()
         handler.removeCallbacks(saverIdleRunnable)
         AnimatedSpriteHelper.syncAll(windowActive = false)
         if (::heroOrbView.isInitialized) heroOrbView.setAnimationEnabled(false)
@@ -584,6 +619,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        hdmiRenderMonitor.stop()
         if (::screensaverOverlay.isInitialized) screensaverOverlay.release()
         if (activeInstance?.get() === this) activeInstance = null
         handler.removeCallbacksAndMessages(null)
@@ -1271,7 +1307,7 @@ class MainActivity : Activity() {
 
         screensaverOverlay = SpatialScreensaverOverlay(this) {
             screensaverOverlay.close()
-            heroOrbView.setAnimationEnabled(heroOrbView.alpha > 0.01f)
+            heroOrbView.setAnimationEnabled(hdmiRenderAllowed && heroOrbView.alpha > 0.01f)
         }
         rootFrame.addView(screensaverOverlay.rootOverlay)
 
@@ -2924,7 +2960,7 @@ class MainActivity : Activity() {
         heroOrbView.compactGlowBoost = dockT
         heroOrbView.alpha = if (dockActive) 1f else (1f - dockT * 1.65f).coerceIn(0f, 1f)
         heroOrbView.setAnimationEnabled(
-            heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
+            hdmiRenderAllowed && heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
         )
         heroOrbView.pivotX = heroSize * 0.5f
         heroOrbView.pivotY = heroSize * 0.5f
@@ -3781,9 +3817,17 @@ class MainActivity : Activity() {
                     assistantState = ast?.optString("state", "idle") ?: "idle"
                     assistantEnabled = astCfg?.optBoolean("enabled", true) ?: true
                     val pName = (astCfg?.optString("name", "") ?: "").trim().ifEmpty { "Алиса" }
-                    val pVoice = (astCfg?.optString("voiceName", "") ?: "").trim().ifEmpty { "Aoede" }
+                    val pProvider = AssistantPersonalities.providerOf(astCfg)
+                    val pVoiceKey = AssistantPersonalities.voiceKey(pProvider)
+                    val pVoice = (astCfg?.optString(pVoiceKey, "") ?: "").trim().ifEmpty {
+                        if (AssistantPersonalities.isOpenAi(pProvider)) "marin" else "Aoede"
+                    }
                     val pPrompt = astCfg?.optString("systemPrompt", "") ?: ""
+                    val pVoiceOptions = AssistantPersonalities.voicesFromStatus(ast)
+                    val pVoiceGender = ast?.optString("voiceGender", "") ?: ""
+                    assistantProviderState = pProvider
                     assistantNameState = pName
+                    assistantVoiceOptions = pVoiceOptions
                     assistantWakePhraseState = astCfg?.optString("wakePhrase", "alisa") ?: "alisa"
                     val availArr = ast?.optJSONObject("wakeWord")?.optJSONArray("availablePhrases")
                     val availSet = LinkedHashSet<String>()
@@ -3795,9 +3839,12 @@ class MainActivity : Activity() {
                     }
                     assistantWakeAvailablePhrases = availSet
                     assistantVoiceState = pVoice
+                    assistantVoiceGenderState = pVoiceOptions.firstOrNull { it.id == pVoice }?.gender ?: pVoiceGender
                     assistantPromptState = pPrompt
                     astEchoGuardState = astCfg?.optBoolean("echoGuard", true) ?: true
-                    astFreeBargeInState = astCfg?.optBoolean("freeBargeIn", false) ?: false
+                    astVoiceBargeInMode = astCfg?.optString("voiceBargeInMode", "")
+                        ?.takeIf { it in listOf("commands", "full", "off") }
+                        ?: if (astCfg?.optBoolean("voiceBargeIn", true) == false) "off" else "commands"
                     val inpCfg = cfg?.optJSONObject("input")
                     if (inpCfg != null) {
                         remoteShortState = inpCfg.optString("remoteShort", "assistant").ifBlank { "assistant" }
@@ -3808,7 +3855,8 @@ class MainActivity : Activity() {
                         remoteBackLongState = inpCfg.optString("remoteBackLong", "stop_alarm").ifBlank { "stop_alarm" }
                         remotePlayDoubleState = inpCfg.optString("remotePlayDouble", "next").ifBlank { "next" }
                     }
-                    LiveOrbState.updateAssistantPersona(pName, pVoice)
+                    LiveOrbState.updateAssistantProvider(pProvider)
+                    LiveOrbState.updateAssistantPersona(pName, pVoice, assistantVoiceGenderState)
 
                     val timersArr = root.optJSONArray("timers")
                     val alarmsArr = root.optJSONArray("alarms")
@@ -3932,7 +3980,7 @@ class MainActivity : Activity() {
                                     putExtra("version", postOtaVer)
                                     putExtra("changelog", postOtaNotes)
                                     putExtra("announce", assistantEnabled && assistantState == "idle" &&
-                                        astCfg?.optBoolean("geminiApiKeySet", false) == true &&
+                                        astCfg?.optBoolean(AssistantPersonalities.keySetField(pProvider), false) == true &&
                                         daemonMusic?.optBoolean("playing", false) != true)
                                 })
                             } else if (!setupDone) {
@@ -5738,6 +5786,27 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
+    /**
+     * Splits [pills] into horizontal rows no wider than [maxWidthPx]; a short list stays a
+     * single row (as before the voice catalogue came from the daemon).
+     */
+    private fun addWrappedModalPills(pills: List<TextView>, maxWidthPx: Int, outRows: MutableList<LinearLayout>) {
+        var row: LinearLayout? = null
+        var used = 0
+        for (p in pills) {
+            p.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+            val margin = (p.layoutParams as? ViewGroup.MarginLayoutParams)?.marginEnd ?: 0
+            val w = p.measuredWidth + margin
+            if (row == null || (used > 0 && used + w > maxWidthPx)) {
+                row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                outRows.add(row)
+                used = 0
+            }
+            row.addView(p)
+            used += w
+        }
+    }
+
     private fun showAssistantPersonaModal() {
         timersScreenRef = null
         val panel = makeModalGlassPanel(690)
@@ -5805,12 +5874,14 @@ class MainActivity : Activity() {
             assistantNameState = clean
             val patch = JSONObject().put("name", clean)
             val wantMale = AssistantPersonalities.isLikelyMaleName(clean)
-            val curIsMale = AssistantPersonalities.isMaleVoice(assistantVoiceState)
+            val curIsMale = AssistantPersonalities.isMaleVoice(assistantVoiceState, assistantProviderState)
             if (wantMale != curIsMale) {
-                assistantVoiceState = AssistantPersonalities.defaultVoiceForName(clean)
-                patch.put("voiceName", assistantVoiceState)
+                assistantVoiceState = AssistantPersonalities.defaultVoiceForName(clean, assistantProviderState)
+                assistantVoiceGenderState = assistantVoiceOptions.firstOrNull { it.id == assistantVoiceState }?.gender.orEmpty()
+                // voiceName for Gemini, openaiVoice for ChatGPT — never both.
+                patch.put(AssistantPersonalities.voiceKey(assistantProviderState), assistantVoiceState)
             }
-            LiveOrbState.updateAssistantPersona(assistantNameState, assistantVoiceState)
+            LiveOrbState.updateAssistantPersona(assistantNameState, assistantVoiceState, assistantVoiceGenderState)
             renderOrbAssistantUi()
             syncServiceChips()
             refreshHighlights()
@@ -5876,30 +5947,37 @@ class MainActivity : Activity() {
         }
         panel.addView(wakeRow)
 
-        panel.addView(makeModalSubHeading("Голос ассистента (Gemini Live TTS)"))
-        val voiceScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
-        }
-        val voiceRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        StationCapabilities.voices.forEach { (id, lbl) ->
+        panel.addView(makeModalSubHeading("Голос ассистента"))
+        // Catalogue of the active backend as published by the daemon; the hard-coded Gemini
+        // list serves a daemon without `assistant.voices[]`.
+        val voiceOptions = AssistantPersonalities.voicesFor(
+            assistantProviderState,
+            assistantVoiceOptions,
+            fallbackGemini = AssistantPersonalities.geminiModalVoices
+        )
+        val voicePills = ArrayList<TextView>()
+        voiceOptions.forEach { opt ->
+            val id = opt.id
+            val lbl = opt.label.ifBlank { id }
             val pill = makeModalChoicePill(lbl, id == assistantVoiceState) {
                 assistantVoiceState = id
-                LiveOrbState.updateAssistantPersona(assistantNameState, id)
+                assistantVoiceGenderState = opt.gender
+                LiveOrbState.updateAssistantPersona(assistantNameState, id, opt.gender)
                 renderOrbAssistantUi()
                 refreshHighlights()
                 postAsync(
                     "http://127.0.0.1:8080/api/config",
-                    JSONObject().put("assistant", JSONObject().put("voiceName", id)).toString()
+                    JSONObject().put("assistant", JSONObject().put(AssistantPersonalities.voiceKey(assistantProviderState), id)).toString()
                 )
                 Toast.makeText(this, "Голос: $lbl", Toast.LENGTH_SHORT).show()
             }
             voiceMap[id] = pill
-            voiceRow.addView(pill)
+            voicePills.add(pill)
         }
-        voiceScroll.addView(voiceRow)
-        panel.addView(voiceScroll)
+        // Up to 10 voices of one backend do not fit a single 646dp-wide row: wrap them.
+        val voiceRows = ArrayList<LinearLayout>()
+        addWrappedModalPills(voicePills, dp(690) - dp(44), voiceRows)
+        voiceRows.forEach { panel.addView(it) }
 
         panel.addView(makeModalSubHeading("Характер ответов"))
         val promptScroll = HorizontalScrollView(this).apply {
@@ -6025,9 +6103,9 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        pillEcho = makeModalChoicePill(if (astEchoGuardState) "Вкл (по имени)" else "Выкл (откр. мик)", true) {
+        pillEcho = makeModalChoicePill(if (astEchoGuardState) "Вкл" else "Выкл", true) {
             astEchoGuardState = !astEchoGuardState
-            pillEcho.text = if (astEchoGuardState) "Вкл (по имени)" else "Выкл (откр. мик)"
+            pillEcho.text = if (astEchoGuardState) "Вкл" else "Выкл"
             postAsync(
                 "http://127.0.0.1:8080/api/config",
                 JSONObject().put("assistant", JSONObject().put("echoGuard", astEchoGuardState)).toString()
@@ -6044,19 +6122,29 @@ class MainActivity : Activity() {
             }
         }
         bargeRow.addView(TextView(this).apply {
-            text = "Перебивание без «Алисы» (бэта)"
+            text = "Голосовое перебивание"
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 12.5f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         lateinit var pillBarge: TextView
-        pillBarge = makeModalChoicePill(if (astFreeBargeInState) "Вкл" else "Выкл", true) {
-            astFreeBargeInState = !astFreeBargeInState
-            pillBarge.text = if (astFreeBargeInState) "Вкл" else "Выкл"
-            postAsync(
-                "http://127.0.0.1:8080/api/config",
-                JSONObject().put("assistant", JSONObject().put("freeBargeIn", astFreeBargeInState)).toString()
-            )
+        val bargeModes = listOf("commands", "off", "full")
+        val bargeLabels = arrayOf("По имени и командам", "Выключено", "На любую речь (бэта)")
+        fun bargeLabel() = bargeLabels[bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)]
+        pillBarge = makeModalChoicePill(bargeLabel(), true) {
+            AlertDialog.Builder(this)
+                .setTitle("Голосовое перебивание")
+                .setSingleChoiceItems(bargeLabels, bargeModes.indexOf(astVoiceBargeInMode).coerceAtLeast(0)) { dialog, which ->
+                    astVoiceBargeInMode = bargeModes[which]
+                    pillBarge.text = bargeLabel()
+                    postAsync(
+                        "http://127.0.0.1:8080/api/config",
+                        JSONObject().put("assistant", JSONObject().put("voiceBargeInMode", astVoiceBargeInMode)).toString()
+                    )
+                    dialog.dismiss()
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
         }
         bargeRow.addView(pillBarge)
         panel.addView(bargeRow)

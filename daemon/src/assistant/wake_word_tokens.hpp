@@ -52,6 +52,15 @@ public:
     bool empty() const { return vocab_.empty(); }
     bool has_token(const std::string& tok) const { return vocab_.count(tok) > 0; }
 
+    std::string normalize_spoken_phrase(const std::string& phrase) const {
+        std::string result;
+        for (const auto& word : extract_normalized_words(phrase)) {
+            if (!result.empty()) result += ' ';
+            result += word;
+        }
+        return result;
+    }
+
     std::vector<std::string> tokenize_phrase(const std::string& phrase) const {
         std::vector<std::string> out;
         if (vocab_.empty()) return out;

@@ -65,12 +65,20 @@ object LiveOrbState {
     @Volatile private var styleSyncedOnce: Boolean = false
     @Volatile var assistantName: String = "Алиса"
     @Volatile var assistantVoice: String = "Aoede"
+    /** "female" / "male" as published by the daemon for the active voice, "" when unknown. */
+    @Volatile var assistantVoiceGender: String = ""
+    /** Active backend ("gemini" / "openai"); only used for the voice-table gender fallback. */
+    @Volatile var assistantProvider: String = AssistantPersonalities.PROVIDER_GEMINI
 
     fun effectiveName(): String =
         assistantName.trim().ifEmpty { "Алиса" }
 
     fun assistantIsMale(): Boolean =
-        AssistantPersonalities.isMaleVoice(assistantVoice)
+        when (assistantVoiceGender) {
+            "male" -> true
+            "female" -> false
+            else -> AssistantPersonalities.isMaleVoice(assistantVoice, assistantProvider)
+        }
 
     fun isGrammaticallyMale(): Boolean =
         assistantIsMale() || AssistantPersonalities.isLikelyMaleName(effectiveName())
@@ -84,7 +92,11 @@ object LiveOrbState {
     fun offWord(): String =
         if (isGrammaticallyMale()) "выключен" else "выключена"
 
-    fun updateAssistantPersona(name: String?, voice: String?) {
+    /**
+     * [gender] is the daemon's "voiceGender" ("female" / "male"); null or anything else keeps
+     * the voice-table lookup of the active backend.
+     */
+    fun updateAssistantPersona(name: String?, voice: String?, gender: String? = null) {
         val cleanName = name?.trim().orEmpty()
         if (cleanName.isNotEmpty()) {
             assistantName = cleanName
@@ -92,6 +104,20 @@ object LiveOrbState {
         val cleanVoice = voice?.trim().orEmpty()
         if (cleanVoice.isNotEmpty()) {
             assistantVoice = cleanVoice
+        }
+        val cleanGender = AssistantPersonalities.normalizeGender(gender)
+        if (cleanGender.isNotEmpty()) {
+            assistantVoiceGender = cleanGender
+        } else if (cleanVoice.isNotEmpty()) {
+            // A different voice without a published gender: do not keep the old voice's one.
+            assistantVoiceGender = ""
+        }
+    }
+
+    fun updateAssistantProvider(provider: String?) {
+        val clean = provider?.trim().orEmpty()
+        if (clean.isNotEmpty()) {
+            assistantProvider = clean
         }
     }
 

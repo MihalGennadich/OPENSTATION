@@ -1,5 +1,6 @@
 #include "assistant/quick_commands.hpp"
 #include "assistant/quiet_speech.hpp"
+#include "assistant/voice_stop_policy.hpp"
 
 #include <array>
 #include <cassert>
@@ -9,8 +10,41 @@
 using namespace openstation;
 
 int main() {
+    assert(quick_command_from_transcript(" стоп! ").command == QuickCommand::Stop);
+    assert(quick_command_from_transcript("не говори стоп").command == QuickCommand::None);
+    assert(quick_command_from_transcript("стоп музыка играет").command == QuickCommand::None);
+    using Target = VoiceStopTarget;
+    // Reply wins even when music is enabled; a second stop after the reply
+    // targets music. A follow-up listening window also targets music.
+    assert(voice_stop_target(true, true, true, true, true, true) == Target::Assistant);
+    assert(voice_stop_target(false, false, false, true, true, true) == Target::Music);
+    assert(voice_stop_target(false, false, true, true, true, true) == Target::Music);
+    assert(voice_stop_target(true, false, true, true, true, true) == Target::Assistant);
+    assert(voice_stop_target(false, true, false, true, true, true) == Target::Assistant);
+    // Disabled interruption cannot fall through to music during a reply.
+    assert(voice_stop_target(true, true, true, false, true, true) == Target::Ignore);
+    // Shut-up/enough still affect only the assistant, never idle music.
+    assert(voice_stop_target(false, false, false, true, true, false) == Target::Ignore);
+    assert(voice_stop_target(false, false, true, true, true, false) == Target::Assistant);
+    assert(voice_stop_target(false, false, false, true, false, true) == Target::Ignore);
+    // A name opens Connecting, then Thinking while its first transcript is pending.
+    // Neither state is an answer yet: the following bare stop must reach music.
+    assert(voice_stop_target(true, false, true, true, true, true, false, true) == Target::Music);
+    assert(voice_stop_target(false, false, true, true, true, true, false, true) == Target::Music);
+    // Once real input/response has begun, pending answers still own stop.
+    assert(voice_stop_target(true, false, true, true, true, true, false, false) == Target::Assistant);
+    // An interrupted answer and audible TTS must never stop underlying music.
+    assert(voice_stop_target(false, false, true, true, true, true, true, true) == Target::Assistant);
+    assert(voice_stop_target(true, true, true, true, true, true, false, false) == Target::Assistant);
+    // The wake chime is feedback, not an answer; no pause after the name is required.
+    assert(voice_stop_target(true, true, true, true, true, true, false, true) == Target::Music);
+    assert(voice_stop_target(false, false, true, false, true, true, true, true) == Target::Ignore);
+    // "Enough/shut up" and disabled music commands cannot become a music stop.
+    assert(voice_stop_target(true, false, true, true, true, false, false, true) == Target::Assistant);
+    assert(voice_stop_target(true, false, true, true, false, true, false, true) == Target::Assistant);
     assert(quick_command_from_transcript("  на паузу! ").command == QuickCommand::Pause);
     assert(quick_command_from_transcript("сними с паузы").command == QuickCommand::Play);
+    assert(quick_command_from_transcript("продолжить").command == QuickCommand::Play);
     assert(quick_command_from_transcript("предыдущий трек").command == QuickCommand::Previous);
     assert(quick_command_from_transcript("следующее видео").command == QuickCommand::VideoNext);
     assert(quick_command_from_transcript("там можно сделать громче музыку").command == QuickCommand::None);

@@ -126,14 +126,56 @@ def validate_plugin(folder_name: str, mf_path: str) -> dict:
     }
 
 
+def local_unreleased() -> dict:
+    """Read source-only exclusions; never silently turn them into release entries."""
+    path = os.path.join(PLUGINS_DIR, "local-unreleased.json")
+    if not os.path.isfile(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as source:
+        data = json.load(source)
+    if not isinstance(data, dict) or set(data) - {"description", "plugins"}:
+        raise ValueError(f"{path}: invalid local-unreleased document")
+    rows = data.get("plugins")
+    if not isinstance(rows, list):
+        raise ValueError(f"{path}: plugins must be a list")
+    excluded = {}
+    allowed = {"id", "version", "status", "manifestPath", "reason"}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) - allowed:
+            raise ValueError(f"{path}: local entries cannot contain release URLs/hashes or unknown fields")
+        pid = row.get("id")
+        if not isinstance(pid, str) or not ID_RE.fullmatch(pid) or pid in excluded:
+            raise ValueError(f"{path}: invalid or duplicate local plugin id")
+        if row.get("status") != "unreleased" or row.get("manifestPath") != f"{pid}/plugin.json":
+            raise ValueError(f"{path}: local plugin must reference its own unreleased manifest")
+        if not isinstance(row.get("version"), str) or not row["version"].strip():
+            raise ValueError(f"{path}: local plugin version is required")
+        if "reason" in row and not isinstance(row["reason"], str):
+            raise ValueError(f"{path}: local plugin reason must be text")
+        excluded[pid] = row
+    return excluded
+
+
 def build_index() -> dict:
     entries = []
+    excluded = local_unreleased()
+    found = set()
     if os.path.isdir(PLUGINS_DIR):
         for name in sorted(os.listdir(PLUGINS_DIR)):
             pdir = os.path.join(PLUGINS_DIR, name)
             mf_path = os.path.join(pdir, "plugin.json")
             if os.path.isdir(pdir) and os.path.isfile(mf_path):
-                entries.append(validate_plugin(name, mf_path))
+                # Local sources still get full manifest and payload-hash validation.
+                entry = validate_plugin(name, mf_path)
+                found.add(name)
+                if name in excluded:
+                    if entry["builtin"] or entry["version"] != excluded[name]["version"]:
+                        raise ValueError(f"{mf_path}: local version mismatch or built-in release exclusion")
+                    continue
+                entries.append(entry)
+    missing = set(excluded) - found
+    if missing:
+        raise ValueError("Local unreleased manifests not found: " + ", ".join(sorted(missing)))
     return {
         "schemaVersion": 2,
         "plugins": entries,

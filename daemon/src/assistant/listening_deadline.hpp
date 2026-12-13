@@ -3,6 +3,19 @@
 #include <chrono>
 
 namespace openstation {
+// Manual-turn input has no transcript until the utterance is committed. Keep
+// the window anchored to the end of playback, not each energy spike. Speech
+// already in progress may finish, but even continuous noise has a hard limit.
+inline bool openai_listening_deadline_expired(std::chrono::steady_clock::duration idle,
+                                             std::chrono::steady_clock::duration elapsed,
+                                             int follow_up_sec, bool had_interaction,
+                                             bool speech_pending) {
+    const int wait = had_interaction ? std::max(1, follow_up_sec) : std::max(8, follow_up_sec);
+    return idle >= std::chrono::seconds(wait) ||
+           (!speech_pending && elapsed >= std::chrono::seconds(wait)) ||
+           elapsed >= std::chrono::seconds(std::max(30, wait));
+}
+
 // Noise can keep the local energy detector active indefinitely. Bound the
 // unconfirmed interval, while a recognized word starts a fresh interval.
 inline bool listening_deadline_expired(std::chrono::steady_clock::duration idle,

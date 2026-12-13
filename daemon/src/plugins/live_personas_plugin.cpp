@@ -426,7 +426,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
     }
     if (action_id == "preview") {
         std::string voice = args.get("voice") ? args.get("voice")->as_str() : "";
-        // The preview text is spoken verbatim by Gemini: keep it short and valid UTF-8.
+        // Keep preview text short and valid UTF-8 for the active voice backend.
         std::string text = utf8_prefix(args.get("text") ? args.get("text")->as_str() : "", 400);
         if (voice.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
@@ -436,7 +436,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
                 if (text.empty()) text = p->greeting;
             }
         }
-        const bool ok = host_.preview_voice && host_.preview_voice(personas::canonical_voice(voice), text);
+        const bool ok = host_.preview_voice && host_.preview_voice(personas::canonical_voice(voice, voice), text);
         out["ok"] = Value::make_bool(ok);
         if (!ok) out["error"] = Value::make_str("preview unavailable");
         return out;

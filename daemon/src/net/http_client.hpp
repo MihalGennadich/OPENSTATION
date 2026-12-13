@@ -19,6 +19,9 @@ struct HttpClientRequest {
     bool verify_tls = true;
     const std::atomic<bool>* abort_req = nullptr;
     std::function<void(size_t)> on_body_progress;
+    // Alternate TCP destination only. Host header, TLS SNI and certificate identity
+    // remain those of url. Cleared on a cross-origin redirect.
+    std::string connect_host_override;
 };
 
 struct HttpClientResponse {

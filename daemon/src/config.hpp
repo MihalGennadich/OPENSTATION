@@ -153,7 +153,12 @@ struct AssistantConfig {
     bool google_search = false;
     bool agent_mode = true;
     bool echo_guard = true;
-    bool free_barge_in = false;
+    // Commands is the safe default; full additionally enables speech-level interruption.
+    std::string voice_barge_in_mode = "commands"; // full | commands | off
+    bool voice_commands_enabled() const {
+        return voice_barge_in_mode == "full" || voice_barge_in_mode == "commands";
+    }
+    bool full_voice_barge_in() const { return voice_barge_in_mode == "full"; }
     bool quiet_whisper_reply = false;
     bool speaker_recognition = true;
     int pre_roll_ms = 450;
@@ -161,7 +166,24 @@ struct AssistantConfig {
     int max_session_sec = 120;
     int vad_silence_ms = 900;
     std::vector<std::string> memory_notes;
+    // OpenAI Realtime (ChatGPT) backend, selected by mode == "openai".
+    std::string openai_api_key;
+    std::string openai_model = "gpt-realtime-2.1-mini";
+    std::string openai_voice = "marin";
+    std::string openai_proxy_host;     // personal SNI relay host; "" = direct route only
+    std::string openai_turn_mode = "manual"; // manual (turn_detection:null + commit) | server_vad
+    bool openai_transcription = true;  // input_audio_transcription for live transcripts and local intents
 };
+
+// Cloud voice backends that share the wake word / session / tool pipeline.
+inline bool is_voice_mode(const std::string& mode) {
+    return mode == "gemini" || mode == "openai";
+}
+
+// Voice of the active backend (each backend has its own voice catalogue).
+inline const std::string& active_voice(const AssistantConfig& c) {
+    return c.mode == "openai" ? c.openai_voice : c.voice_name;
+}
 
 struct WyomingConfig {
     bool enabled = true;

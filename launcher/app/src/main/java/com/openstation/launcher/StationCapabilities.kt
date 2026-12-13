@@ -9,16 +9,8 @@ object StationCapabilities {
     @Volatile var synced: Boolean = false
         private set
 
-    @Volatile var voices: List<Pair<String, String>> = listOf(
-        "Aoede" to "Aoede (жен.)",
-        "Kore" to "Kore (жен.)",
-        "Leda" to "Leda (живой)",
-        "Zephyr" to "Zephyr (лёгк.)",
-        "Puck" to "Puck (муж.)",
-        "Charon" to "Charon (глуб.)",
-        "Fenrir" to "Fenrir (энерг.)",
-        "Orus" to "Orus (ровн.)"
-    )
+    @Volatile var voices: List<Pair<String, String>> =
+        AssistantPersonalities.geminiFallbackVoices.map { it.id to it.label }
         private set
 
     @Volatile var audioRoutes: List<String> = listOf("auto", "speakers", "headphones", "both", "hdmi")
@@ -110,7 +102,7 @@ object StationCapabilities {
                 val gender = if (o.optString("gender", "") == "male") "муж." else "жен."
                 parsed.add(id to "$id ($gender)")
             }
-            if (parsed.isNotEmpty()) voices = parsed
+            if (parsed.isNotEmpty()) voices = AssistantPersonalities.geminiVoicesFromCapabilities(parsed).map { it.id to it.label }
         }
         strList(cap.optJSONArray("audioRoutes")).takeIf { it.isNotEmpty() }?.let { audioRoutes = it }
         strList(cap.optJSONArray("eqPresets")).filter { it != "custom" }.takeIf { it.isNotEmpty() }?.let {

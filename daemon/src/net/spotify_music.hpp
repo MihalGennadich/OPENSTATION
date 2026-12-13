@@ -17,8 +17,12 @@ public:
     explicit SpotifyMusic(const std::atomic<bool>& shutdown);
     HttpResponse handle(const HttpRequest& request);
     void pause_if_playing();
+    std::string legacy_provider();
+    json::Value music_status(const std::atomic<bool>* abort);
+    json::Value music_command(const std::string& action, const json::Value& args, const std::atomic<bool>* abort);
+
     bool selected();
-    HttpResponse voice_command(const json::Value& args);
+    HttpResponse voice_command(const json::Value& args, const std::atomic<bool>* abort = nullptr);
     void set_provider(const std::string& provider);
 
 private:
@@ -26,12 +30,14 @@ private:
     HttpResponse begin(const json::Value& input);
     HttpResponse finish(const std::string& state, const std::string& code);
     HttpResponse status();
-    HttpResponse browse(const json::Value& input, const SpotifyTrackRequest* requested_track = nullptr);
-    HttpResponse tv_command(const json::Value& input);
-    HttpResponse command(const json::Value& input);
-    int exchange(const std::string& client, const std::string& form, bool refresh);
+    HttpResponse browse(const json::Value& input, const SpotifyTrackRequest* requested_track = nullptr,
+                        const std::atomic<bool>* abort = nullptr);
+    HttpResponse tv_command(const json::Value& input, const std::atomic<bool>* abort = nullptr);
+    HttpResponse command(const json::Value& input, const std::atomic<bool>* abort = nullptr);
+    int exchange(const std::string& client, const std::string& form, bool refresh,
+                 const std::atomic<bool>* abort = nullptr);
     int api(const std::string& path, json::Value& output, const char* method = "GET",
-            const std::string& body = "");
+            const std::string& body = "", const std::atomic<bool>* abort = nullptr);
     bool save(const std::string& provider, const std::string& client, const std::string& refresh) const;
 
     const std::atomic<bool>& shutdown_;

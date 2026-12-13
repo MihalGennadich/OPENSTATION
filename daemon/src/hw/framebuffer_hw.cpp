@@ -25,6 +25,7 @@ namespace openstation {
 namespace {
 
 [[maybe_unused]] constexpr double kPi = 3.14159265358979323846;
+constexpr int kScreenW = 25; // front LED matrix width, pixels
 
 Rgb parse_hex_color(const std::string& hex, Rgb fallback) {
     if (hex.size() == 7 && hex[0] == '#') {

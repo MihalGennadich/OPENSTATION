@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "assistant/assistant_voices.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/json_min.hpp"
 #include "utils/text.hpp"
@@ -96,6 +97,9 @@ inline bool is_male_voice(const std::string& name) {
     for (const auto& v : all_voices()) {
         if (lower_ascii(v.name) == want) return v.male;
     }
+    for (const auto& v : voices_for("openai")) {
+        if (lower_ascii(v.id) == want) return std::string(v.gender) == "male";
+    }
     return false;
 }
 
@@ -124,9 +128,11 @@ inline std::string voice_from_hint(const std::string& hint) {
 }
 
 inline std::string canonical_voice(const std::string& raw, const std::string& fallback = "Leda") {
-    const std::string want = lower_ascii(raw);
-    for (const auto& v : all_voices()) {
-        if (lower_ascii(v.name) == want) return v.name;
+    const std::string want = lower_ascii(voices_detail::trim_ws(raw));
+    for (const char* provider : {"gemini", "openai"}) {
+        for (const auto& v : voices_for(provider)) {
+            if (lower_ascii(v.id) == want) return v.id;
+        }
     }
     const std::string hinted = voice_from_hint(raw);
     return hinted.empty() ? fallback : hinted;
@@ -294,9 +300,12 @@ inline bool persona_from_json(const json::Value& o, Persona& out, std::string& e
     out.name = utf8_prefix(name->as_str(), 96);
     if (const auto* v = o.get("icon"); v && v->is_str()) out.icon = utf8_prefix(v->as_str(), 16);
     if (const auto* v = o.get("tagline"); v && v->is_str()) out.tagline = utf8_prefix(v->as_str(), 160);
-    out.voice_name = canonical_voice(o.get("voiceName") && o.get("voiceName")->is_str()
-                                         ? o.get("voiceName")->as_str()
-                                         : std::string("Leda"));
+    if (const auto* voice = o.get("voiceName")) {
+        if (!voice->is_str() || (out.voice_name = canonical_voice(voice->as_str(), "")).empty()) {
+            err = "unknown persona voiceName";
+            return false;
+        }
+    } // An absent voice keeps Persona's existing Gemini default; explicit unknown ids never silently become Leda.
     if (const auto* v = o.get("faceStyle"); v && v->is_str()) {
         const std::string f = v->as_str();
         if (is_known_face_style(f)) out.face_style = f;
@@ -321,9 +330,19 @@ inline json::Value voices_json() {
     for (const auto& v : all_voices()) {
         Value o = Value::make_obj();
         o["name"] = Value::make_str(v.name);
+        o["provider"] = Value::make_str("gemini");
         o["male"] = Value::make_bool(v.male);
         o["gender"] = Value::make_str(v.male ? "male" : "female");
         o["description"] = Value::make_str(v.description);
+        arr.push(std::move(o));
+    }
+    for (const auto& v : voices_for("openai")) {
+        Value o = Value::make_obj();
+        o["name"] = Value::make_str(v.id);
+        o["provider"] = Value::make_str("openai");
+        o["male"] = Value::make_bool(std::string(v.gender) == "male");
+        o["gender"] = Value::make_str(v.gender);
+        o["description"] = Value::make_str(v.tags_ru);
         arr.push(std::move(o));
     }
     return arr;

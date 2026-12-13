@@ -1,0 +1,98 @@
+{
+  "date": "2026-12-05",
+  "cases": [
+    {
+      "fixture": "alice",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "алиса"
+      ]
+    },
+    {
+      "fixture": "alice_stop",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "алиса",
+        "стоп"
+      ]
+    },
+    {
+      "fixture": "alice_music",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "алиса"
+      ]
+    },
+    {
+      "fixture": "stop",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "стоп"
+      ]
+    },
+    {
+      "fixture": "quiet",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "замолчи"
+      ]
+    },
+    {
+      "fixture": "enough",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "хватит"
+      ]
+    },
+    {
+      "fixture": "jarvis",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "джарвис"
+      ]
+    },
+    {
+      "fixture": "jarvis_stop",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "джарвис",
+        "стоп"
+      ]
+    },
+    {
+      "fixture": "jarvis_music",
+      "reference": false,
+      "pass": true,
+      "hits": [
+        "джарвис"
+      ]
+    },
+    {
+      "fixture": "alice",
+      "reference": true,
+      "pass": true,
+      "hits": []
+    },
+    {
+      "fixture": "stop",
+      "reference": true,
+      "pass": true,
+      "hits": []
+    }
+  ],
+  "failures": 0,
+  "synthetic": true,
+  "liveDialogue": false,
+  "callbackTransitionMs": 200,
+  "runtime": "Sherpa 2.0.2",
+  "daemonSha256": "20f5881719eeab969aeaeea1d21b5203acc3c8ab5c8d93d42830aeed9f2ecd8c",
+  "unitTestsPassed": 20
+}

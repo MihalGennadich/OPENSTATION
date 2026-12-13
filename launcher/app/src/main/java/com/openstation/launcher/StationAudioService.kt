@@ -759,7 +759,8 @@ class StationAudioService : Service() {
                     LiveOrbState.updateStyles(clk, vis, autoVis)
                     val aName = obj.optString("assistantName", "")
                     val aVoice = obj.optString("voiceName", "")
-                    LiveOrbState.updateAssistantPersona(aName, aVoice)
+                    val aGender = if (obj.has("voiceGender")) obj.optString("voiceGender", "") else null
+                    LiveOrbState.updateAssistantPersona(aName, aVoice, aGender)
                     Log.i(TAG, "Synced styles: clock=$clk, vis=$vis, autoVis=$autoVis, name=$aName")
                 }
                 "weather_event" -> {
@@ -963,7 +964,7 @@ class StationAudioService : Service() {
                         val seconds = obj.optInt("seconds", -1)
                         if (seconds in 0..36000) musicPlayer.seekTo(seconds * 1000L)
                     } else if (act.isNotEmpty()) {
-                        handleMusicAction(act)
+                        handleMusicAction(act, obj.optString("service", ""))
                     }
                 }
                 "assistant_event" -> {
@@ -1287,18 +1288,14 @@ class StationAudioService : Service() {
 
     fun dispatchMusicAction(rawAction: String) = handleMusicAction(rawAction)
 
-    private fun handleMusicAction(rawAction: String) {
+    private fun handleMusicAction(rawAction: String, service: String = "") {
         val act = rawAction.trim().uppercase()
         if (act == "PAUSE_ALL") {
             musicPlayer.pause()
             radioPlayer.pause()
             return
         }
-        if (radioPlayer.isActiveOwner() && act in setOf(
-                "PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY", "PAUSE", "STOP",
-                "MOVE_FORWARD", "NEXT", "MOVE_BACKWARD", "PREV", "PREVIOUS", "LIKE"
-            )
-        ) {
+        if (MusicActionRouting.shouldForwardToRadio(act, service, radioPlayer.isActiveOwner())) {
             handleRadioTransport(act)
             return
         }

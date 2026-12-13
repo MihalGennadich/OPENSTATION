@@ -65,6 +65,11 @@ int main() {
     assert(checks["microphone"].as_str() == "ok");
 
     DaemonConfig source, target;
+    source.assistant.openai_api_key = "private-example";
+    source.assistant.openai_voice = "coral";
+    source.assistant.voice_barge_in_mode = "commands";
+    target.assistant.openai_voice = "ash";
+    target.assistant.voice_barge_in_mode = "off";
     source.assistant.gemini_api_key = "private-example";
     source.assistant.cloud_api_key = "private-example";
     source.assistant.memory_notes = {"private-example"};
@@ -90,12 +95,18 @@ int main() {
     Value copy;
     assert(json::Parser::parse(file.dump(2), copy));
     assert(restore(copy, target, digest));
+    assert(target.assistant.openai_voice == "coral");
+    assert(target.assistant.voice_barge_in_mode == "commands");
     assert(target.audio.mic_muted && target.mqtt.password == "preserved");
     assert(target.led_ring.brightness == 71 && target.audio.eq_bands[0] == 2.5f);
     assert(target.alarms.size() == 1 && target.alarms.front().label == "Утро");
     assert(target.led_screen.face_style == "cyber_demon" && !target.led_screen.face_glitches);
     assert(!target.led_screen.face_background && !target.led_screen.face_emotions && !target.led_screen.face_effects);
     auto legacy = copy;
+    legacy["settings"]["assistant"].obj_val.erase("voiceBargeInMode");
+    legacy["settings"]["assistant"].obj_val.erase("openaiVoice");
+    legacy["settings"]["assistant"]["freeBargeIn"] = Value::make_bool(true);
+    target.assistant.openai_voice = "ash";
     for (const auto* k : {"faceStyle","faceGlitches","faceEffects","faceBackground","faceEmotions"})
         legacy["settings"]["ledScreen"].obj_val.erase(k);
     legacy["settings"].obj_val.erase("night");
@@ -105,6 +116,8 @@ int main() {
     legacy["sha256"] = Value::make_str(digest(old_body.data(),old_body.size()));
     target.led_screen.face_style = "cat";
     assert(restore(legacy,target,digest) && target.led_screen.face_style == "cat");
+    assert(target.assistant.openai_voice == "ash");
+    assert(target.assistant.voice_barge_in_mode == "commands");
     source.night.enabled=true;
     source.night.volume=18;
     source.led_screen.pixel_frames=std::string(3200,'2');

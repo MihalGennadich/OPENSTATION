@@ -50,6 +50,10 @@ public:
         }
     }
 
+    int active_frames() const { return active_; }
+    int voiced_frames() const { return voiced_; }
+    int unvoiced_frames() const { return unvoiced_; }
+
     bool detected() const {
         return active_ >= 8 && voiced_ * 4 <= active_ &&
                unvoiced_ * 5 >= active_ * 3 && max_rms_ >= min_rms_ * 1.28f;

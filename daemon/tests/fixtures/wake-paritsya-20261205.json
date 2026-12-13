@@ -1,0 +1,615 @@
+{
+  "summary": [
+    {
+      "condition": "clean",
+      "negatives": 12,
+      "falseWakes": 0,
+      "positives": 14,
+      "trueWakes": 14
+    },
+    {
+      "condition": "room",
+      "negatives": 12,
+      "falseWakes": 0,
+      "positives": 14,
+      "trueWakes": 14
+    }
+  ],
+  "cases": [
+    {
+      "id": "paritsya-clean",
+      "text": "Париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 1809,
+      "voice": "Irina"
+    },
+    {
+      "id": "paritsya-room",
+      "text": "Париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 1545,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-paritsya-clean",
+      "text": "Париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 1612,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-paritsya-room",
+      "text": "Париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 1665,
+      "voice": "Pavel"
+    },
+    {
+      "id": "ne_paritsya-clean",
+      "text": "Не надо париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2180,
+      "voice": "Irina"
+    },
+    {
+      "id": "ne_paritsya-room",
+      "text": "Не надо париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2636,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-ne_paritsya-clean",
+      "text": "Не надо париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 5242,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-ne_paritsya-room",
+      "text": "Не надо париться.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 6711,
+      "voice": "Pavel"
+    },
+    {
+      "id": "bath-clean",
+      "text": "Пойдём париться в баню.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2709,
+      "voice": "Irina"
+    },
+    {
+      "id": "bath-room",
+      "text": "Пойдём париться в баню.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2495,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-bath-clean",
+      "text": "Пойдём париться в баню.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2029,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-bath-room",
+      "text": "Пойдём париться в баню.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2020,
+      "voice": "Pavel"
+    },
+    {
+      "id": "question-clean",
+      "text": "Ты будешь париться?",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 1990,
+      "voice": "Irina"
+    },
+    {
+      "id": "question-room",
+      "text": "Ты будешь париться?",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 1922,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-question-clean",
+      "text": "Ты будешь париться?",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2135,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-question-room",
+      "text": "Ты будешь париться?",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 1962,
+      "voice": "Pavel"
+    },
+    {
+      "id": "worry-clean",
+      "text": "Не стоит париться по этому поводу.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2406,
+      "voice": "Irina"
+    },
+    {
+      "id": "worry-room",
+      "text": "Не стоит париться по этому поводу.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2471,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-worry-clean",
+      "text": "Не стоит париться по этому поводу.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2543,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-worry-room",
+      "text": "Не стоит париться по этому поводу.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2404,
+      "voice": "Pavel"
+    },
+    {
+      "id": "rest-clean",
+      "text": "Попариться и отдохнуть.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2300,
+      "voice": "Irina"
+    },
+    {
+      "id": "rest-room",
+      "text": "Попариться и отдохнуть.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2357,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-rest-clean",
+      "text": "Попариться и отдохнуть.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2149,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-rest-room",
+      "text": "Попариться и отдохнуть.",
+      "expected": null,
+      "name": "алиса",
+      "condition": "room",
+      "hits": 0,
+      "firstAudioMs": -1,
+      "workMs": 2172,
+      "voice": "Pavel"
+    },
+    {
+      "id": "alice-clean",
+      "text": "Алиса.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1598,
+      "voice": "Irina"
+    },
+    {
+      "id": "alice-room",
+      "text": "Алиса.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1617,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-alice-clean",
+      "text": "Алиса.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1511,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-alice-room",
+      "text": "Алиса.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1614,
+      "voice": "Pavel"
+    },
+    {
+      "id": "alice_continue-clean",
+      "text": "Алиса, продолжи.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2594,
+      "voice": "Irina"
+    },
+    {
+      "id": "alice_continue-room",
+      "text": "Алиса, продолжи.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2396,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-alice_continue-clean",
+      "text": "Алиса, продолжи.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1985,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-alice_continue-room",
+      "text": "Алиса, продолжи.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1952,
+      "voice": "Pavel"
+    },
+    {
+      "id": "alice_stop-clean",
+      "text": "Алиса, стоп.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1971,
+      "voice": "Irina"
+    },
+    {
+      "id": "alice_stop-room",
+      "text": "Алиса, стоп.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2448,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-alice_stop-clean",
+      "text": "Алиса, стоп.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2044,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-alice_stop-room",
+      "text": "Алиса, стоп.",
+      "expected": "алиса",
+      "name": "алиса",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 1892,
+      "voice": "Pavel"
+    },
+    {
+      "id": "vega-clean",
+      "text": "Вега, включи музыку.",
+      "expected": "вега",
+      "name": "вега",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2395,
+      "voice": "Irina"
+    },
+    {
+      "id": "vega-room",
+      "text": "Вега, включи музыку.",
+      "expected": "вега",
+      "name": "вега",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2420,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-vega-clean",
+      "text": "Вега, включи музыку.",
+      "expected": "вега",
+      "name": "вега",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2169,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-vega-room",
+      "text": "Вега, включи музыку.",
+      "expected": "вега",
+      "name": "вега",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2049,
+      "voice": "Pavel"
+    },
+    {
+      "id": "jarvis_continue-clean",
+      "text": "Джарвис, продолжи.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2486,
+      "voice": "Irina"
+    },
+    {
+      "id": "jarvis_continue-room",
+      "text": "Джарвис, продолжи.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2419,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-jarvis_continue-clean",
+      "text": "Джарвис, продолжи.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2178,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-jarvis_continue-room",
+      "text": "Джарвис, продолжи.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2112,
+      "voice": "Pavel"
+    },
+    {
+      "id": "jarvis_stop-clean",
+      "text": "Джарвис, стоп.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2122,
+      "voice": "Irina"
+    },
+    {
+      "id": "jarvis_stop-room",
+      "text": "Джарвис, стоп.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2088,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-jarvis_stop-clean",
+      "text": "Джарвис, стоп.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2032,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-jarvis_stop-room",
+      "text": "Джарвис, стоп.",
+      "expected": "джарвис",
+      "name": "джарвис",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 1580,
+      "workMs": 2126,
+      "voice": "Pavel"
+    },
+    {
+      "id": "marusya-clean",
+      "text": "Маруся, включи музыку.",
+      "expected": "маруся",
+      "name": "маруся",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2641,
+      "voice": "Irina"
+    },
+    {
+      "id": "marusya-room",
+      "text": "Маруся, включи музыку.",
+      "expected": "маруся",
+      "name": "маруся",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2682,
+      "voice": "Irina"
+    },
+    {
+      "id": "male-marusya-clean",
+      "text": "Маруся, включи музыку.",
+      "expected": "маруся",
+      "name": "маруся",
+      "condition": "clean",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2300,
+      "voice": "Pavel"
+    },
+    {
+      "id": "male-marusya-room",
+      "text": "Маруся, включи музыку.",
+      "expected": "маруся",
+      "name": "маруся",
+      "condition": "room",
+      "hits": 1,
+      "firstAudioMs": 940,
+      "workMs": 2323,
+      "voice": "Pavel"
+    }
+  ],
+  "scope": "offline Android C API, synthetic speech; not the original room recording",
+  "threshold": 0.2,
+  "boost": 0.5,
+  "voices": [
+    "Microsoft Irina Desktop",
+    "Microsoft Pavel"
+  ],
+  "sampleRate": 16000,
+  "noise": "12 dB white noise; deterministic Python Random(42)",
+  "echoes": [
+    [
+      1120,
+      0.35
+    ],
+    [
+      1920,
+      0.2
+    ],
+    [
+      3200,
+      0.12
+    ]
+  ]
+}

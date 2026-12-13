@@ -1,5 +1,10 @@
 #include "assistant/assistant_intents.hpp"
+#include "assistant/assistant_catalog.hpp"
+#include "assistant/music_reply_policy.hpp"
+#include "assistant/music_router.hpp"
 #include "assistant/assistant_manager.hpp"
+#include "assistant/assistant_voices.hpp"
+#include "assistant/openai_realtime.hpp"
 #include "assistant/dictation_manager.hpp"
 #include "assistant/focus_helper_dex.hpp"
 #include "assistant/timer_manager.hpp"
@@ -29,6 +34,7 @@
 #include "net/spotify_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
+#include "net/grounded_search.hpp"
 #include "ota/ota_health.hpp"
 #include "ota/ota_trial.hpp"
 #include "system/stability.hpp"
@@ -46,6 +52,7 @@
 #include "system/station_helpers.hpp"
 #include "utils/json_min.hpp"
 #include "utils/logger.hpp"
+#include "utils/daemon_instance_lock.hpp"
 #include "web/http_ws_server.hpp"
 #include "wyoming/wyoming_server.hpp"
 #include "zigbee/zigbee_manager.hpp"
@@ -139,6 +146,155 @@ using openstation::probe_gemini_live_json;
 using openstation::compute_amp_curve;
 using openstation::probe_android_stream_music;
 
+namespace {
+
+const char* openai_error_kind_tag(openstation::live::ErrorKind kind) {
+    using openstation::live::ErrorKind;
+    switch (kind) {
+    case ErrorKind::GeoBlocked: return "geo";
+    case ErrorKind::Auth: return "auth";
+    case ErrorKind::Quota: return "quota";
+    case ErrorKind::RateLimit: return "rate_limit";
+    case ErrorKind::Server: return "server";
+    case ErrorKind::Transport: return "transport";
+    case ErrorKind::InvalidRequest: return "invalid_request";
+    case ErrorKind::SessionExpired: return "session_expired";
+    case ErrorKind::None: break;
+    }
+    return "";
+}
+
+int64_t steady_ms_main() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+} // namespace
+
+// Connectivity probe for the OpenAI Realtime backend: opens the WebSocket with the
+// bearer header, waits for session.created, answers with the real session.update and
+// reports session.updated. No audio is sent, so the probe costs no tokens.
+openstation::json::Value probe_openai_realtime_json(const std::string& api_key_in,
+                                                    const std::string& model_in,
+                                                    const std::string& voice_in,
+                                                    bool transcription) {
+    using namespace openstation;
+    using json::Value;
+
+    Value res = Value::make_obj();
+    res["provider"] = Value::make_str("openai");
+    res["via"] = Value::make_str("direct");
+    res["latencyMs"] = Value::make_int(0);
+    res["code"] = Value::make_int(0);
+    res["kind"] = Value::make_str("");
+    res["expiresAt"] = Value::make_int(0);
+
+    AssistantConfig cfg;
+    cfg.openai_api_key = openai_rt::sanitize_api_key(api_key_in);
+    cfg.openai_model = trim_ws_copy(model_in);
+    if (!openai_rt::model_allowed(cfg.openai_model)) cfg.openai_model = openai_rt::kDefaultModel;
+    if (cfg.openai_api_key.empty()) {
+        res["ok"] = Value::make_bool(false);
+        res["kind"] = Value::make_str("auth");
+        res["error"] = Value::make_str("Укажите OpenAI API Key");
+        return res;
+    }
+
+    ensure_sntp_time(1500);
+    auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&]() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t0).count();
+    };
+    // One overall budget (connect 5.5 s + wait 5 s): the launcher's HTTP read timeout is 13 s.
+    const auto deadline = t0 + std::chrono::milliseconds(5500 + 5000);
+
+    openai_rt::SessionParams params;
+    params.instructions = "You are a connectivity probe. Reply with one short word.";
+    // The saved voice and transcription settings, so the probe rejects what the session would.
+    if (voice_known("openai", trim_ws_copy(voice_in))) params.voice = trim_ws_copy(voice_in);
+    params.transcription = transcription;
+    params.tools = openai_rt::convert_tool_decls(build_tool_decls(cfg, "openai", json::Value::make_arr()));
+    params.event_id_prefix = "evtprobe";
+    openai_rt::Session proto(params);
+
+    TlsWsClient ws;
+    WsUpgradeInfo upgrade_info;
+    std::string err;
+    std::vector<std::string> pending_tx;
+    const bool connected = ws.connect(openai_rt::kHost, openai_rt::kPort, openai_rt::ws_path(cfg),
+                                      "/data/local/openstation/cacert.pem", err, 5500, "", false,
+                                      openai_rt::handshake_headers(cfg), &upgrade_info, true);
+    auto finish_error = [&](const openai_rt::ErrorInfo& ei) {
+        ws.close();
+        res["ok"] = Value::make_bool(false);
+        res["latencyMs"] = Value::make_int(elapsed());
+        res["code"] = Value::make_int(upgrade_info.status);
+        res["kind"] = Value::make_str(openai_error_kind_tag(ei.kind));
+        res["error"] = Value::make_str(ei.text);
+        return res;
+    };
+    if (!connected) {
+        if (upgrade_info.status != 0) return finish_error(openai_rt::classify_upgrade_failure(upgrade_info, err));
+        return finish_error(openai_rt::ErrorInfo{openstation::live::ErrorKind::Transport, true,
+                                                 "Нет связи с OpenAI: " + openai_rt::scrub_secrets(err), err});
+    }
+
+    bool ready = false;
+    while (ws.is_connected()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return finish_error(openai_rt::ErrorInfo{openstation::live::ErrorKind::Transport, true,
+                                                     "Таймаут готовности сессии OpenAI (session.updated)", "timeout"});
+        }
+        const int rem = static_cast<int>(std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                  deadline - std::chrono::steady_clock::now()).count()));
+        WsFrame fr;
+        std::string rerr;
+        WsRecvStatus st = ws.recv_frame(fr, std::min(rem, 5000), rerr);
+        if (st == WsRecvStatus::Frame && (fr.opcode == 0x01 || fr.opcode == 0x02)) {
+            std::vector<std::string> tx;
+            auto events = proto.on_server_frame(fr.payload, steady_ms_main(), tx);
+            for (auto& f : tx) {
+                if (!ws.send_text(f)) {
+                    return finish_error(openai_rt::ErrorInfo{openstation::live::ErrorKind::Transport, true,
+                                                             "Нет связи с OpenAI: send failed", "send failed"});
+                }
+            }
+            for (const auto& ev : events) {
+                if (ev.kind == openstation::live::LiveEvent::Kind::Ready) {
+                    ready = true;
+                } else if (ev.kind == openstation::live::LiveEvent::Kind::Error) {
+                    // The adapter already classified the error; rebuild the ErrorInfo from the event.
+                    openai_rt::ErrorInfo info{ev.error_kind, ev.fatal, ev.text, proto.last_error_detail()};
+                    return finish_error(info);
+                }
+            }
+            if (ready) break;
+            continue;
+        }
+        if (st == WsRecvStatus::Closed) {
+            std::string reason = fr.close_reason.empty() && fr.payload.size() > 2 ? fr.payload.substr(2) : fr.close_reason;
+            return finish_error(openai_rt::classify_close(fr.close_code, reason, true));
+        }
+        if (st == WsRecvStatus::Error) {
+            return finish_error(openai_rt::ErrorInfo{openstation::live::ErrorKind::Transport, true,
+                                                     "Нет связи с OpenAI: " + openai_rt::scrub_secrets(rerr), rerr});
+        }
+        // Timeout: loop, the deadline check above ends the wait.
+    }
+    ws.close();
+    if (!ready) {
+        return finish_error(openai_rt::ErrorInfo{openstation::live::ErrorKind::Transport, true,
+                                                 "Нет связи с OpenAI: соединение закрыто", "closed"});
+    }
+    res["ok"] = Value::make_bool(true);
+    res["latencyMs"] = Value::make_int(elapsed());
+    res["code"] = Value::make_int(0);
+    res["error"] = Value::make_str("");
+    res["expiresAt"] = Value::make_int(proto.expires_at());
+    return res;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -204,6 +360,16 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        if (strcmp(argv[i], "--probe-openai") == 0) {
+            using namespace openstation;
+            const std::string key = (i + 1 < argc) ? argv[i + 1] : "";
+            const std::string model = (i + 2 < argc) ? argv[i + 2] : "";
+            const std::string voice = (i + 3 < argc) ? argv[i + 3] : "";
+            openstation::json::Value pr = probe_openai_realtime_json(key, model, voice, true);
+            const std::string err_text = openai_rt::scrub_secrets(pr.dump(-1));
+            printf("PROBE [openai]: %s\n", err_text.c_str());
+            return pr.get("ok") && pr.get("ok")->as_bool(false) ? 0 : 1;
+        }
         if (strcmp(argv[i], "--probe-http") == 0) {
             using namespace openstation;
             for (int j = i + 1; j < argc; ++j) {
@@ -218,6 +384,45 @@ int main(int argc, char** argv) {
                 printf("BODY: %s\n---\n", preview.c_str());
             }
             return 0;
+        }
+        if (strcmp(argv[i], "--probe-search") == 0) {
+            using namespace openstation;
+            DaemonConfig probe_cfg;
+            if (!probe_cfg.load() || i + 2 >= argc) return 2;
+            SearchOptions options;
+            options.provider = argv[i + 1];
+            if (options.provider == "openai-mini") {
+                options.provider = "openai";
+                options.openai_model = "gpt-5.4-mini";
+            }
+            if (options.provider == "google-flash") {
+                options.provider = "google";
+                options.google_model = "gemini-3.8-flash";
+            }
+            if (options.provider == "google-legacy") {
+                options.provider = "google";
+                options.google_model = "gemini-2.5-flash-lite";
+            }
+            options.openai_key = probe_cfg.assistant.openai_api_key;
+            options.gemini_key = probe_cfg.assistant.gemini_api_key;
+            // Exercise a Gemini-only installation without changing its saved config.
+            if (options.provider == "gemini-only") {
+                options.provider = "auto";
+                options.openai_key.clear();
+            }
+            if (options.provider == "google-routed") {
+                options.provider = "google";
+                options.google_connect_host = select_fast_proxy(probe_cfg.assistant.gemini_proxy_host,
+                    "/data/local/openstation/cacert.pem");
+                if (options.google_connect_host.empty()) {
+                    printf("{\"ok\":false,\"error\":\"Configured Gemini route unavailable\"}\n");
+                    return 1;
+                }
+            }
+            const auto result = grounded_web_search(options, argv[i + 2],
+                i + 3 < argc ? argv[i + 3] : "", 5);
+            printf("%s\n", result.dump().c_str());
+            return result.get("ok") && result.get("ok")->as_bool() ? 0 : 1;
         }
         if (strcmp(argv[i], "--probe-web") == 0) {
             using namespace openstation;
@@ -249,6 +454,15 @@ int main(int argc, char** argv) {
             for (int fd = 3; fd < 1024; ++fd) ::close(fd);
             break;
         }
+    }
+
+    // Acquire after daemonization (which closes descriptors), before any hardware,
+    // audio, recognition or network workers. Competing launchers are harmless.
+    openstation::DaemonInstanceLock instance_lock;
+    if (!instance_lock.acquire("/data/local/openstation/openstationd.lock")) {
+        const int error = errno;
+        fprintf(stderr, "OpenStation instance lock: %s\n", strerror(error));
+        return (error == EACCES || error == EAGAIN) ? 0 : 1;
     }
 
     tzset();
@@ -1149,7 +1363,12 @@ int main(int argc, char** argv) {
         std::string loc_city = !c.location.city.empty() ? c.location.city : c.location.resolved_city;
         scmd["locationCity"] = json::Value::make_str(loc_city);
         scmd["assistantName"] = json::Value::make_str(c.assistant.name);
-        scmd["voiceName"] = json::Value::make_str(c.assistant.voice_name);
+        scmd["voiceName"] = json::Value::make_str(active_voice(c.assistant));
+        // The launcher picks the grammatical gender from the voice catalogue of the
+        // active backend (OpenAI voice ids are not in its Gemini table).
+        scmd["provider"] = json::Value::make_str(c.assistant.mode);
+        scmd["voiceGender"] = json::Value::make_str(
+            voice_is_male(c.assistant.mode == "openai" ? "openai" : "gemini", active_voice(c.assistant)) ? "male" : "female");
         send_udp_json(8086, scmd.dump(-1));
     };
 
@@ -1332,8 +1551,11 @@ int main(int argc, char** argv) {
                                        int* out_twe = nullptr,
                                        int* out_hp = nullptr) {
         int clamped = 0;
-        int prev = 0;
+        int prev = volume_osd_pct.load();
+        startup_ramp_cancel.store(true);
+        startup_ramp_pending.store(false);
         bool sent_udp = false;
+        note_user_volume(std::clamp(prev + delta_pct, 0, 100), false);
         {
             std::lock_guard<std::mutex> lk(vol_apply_mu);
             last_daemon_vol_cmd_ms.store(steady_ms_now());
@@ -1412,6 +1634,8 @@ int main(int argc, char** argv) {
             if (fscanf(uf, "%lf", &uptime_s) != 1) uptime_s = -1.0;
             fclose(uf);
         }
+        // Upstream heuristic: uptime in [0, 240s), not a boot identity.
+        // A restart in that window is capped too; a delayed first start is not.
         const bool cold_boot = openstation::is_cold_boot(uptime_s);
         startup_max_pct.store(openstation::startup_cap_pct(cold_boot, cfg.audio.startup_max_volume));
         const int last = startup_volume_target.load();
@@ -1564,7 +1788,7 @@ int main(int argc, char** argv) {
                     return;
                 }
             }
-            if (c.assistant.enabled && c.assistant.mode == "gemini") {
+            if (c.assistant.enabled && is_voice_mode(c.assistant.mode)) {
                 assistant.toggle_session();
             } else if (c.wyoming.enabled) {
                 if (wyoming.is_streaming()) wyoming.stop_session();
@@ -1737,7 +1961,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load()) {
-                    if (c.assistant.enabled && c.assistant.mode == "gemini" && remote_voice_available.load() &&
+                    if (c.assistant.enabled && is_voice_mode(c.assistant.mode) && remote_voice_available.load() &&
                         ensure_launcher_service_udp(8086) && assistant.begin_remote_turn()) {
                         json::Value cmd = json::Value::make_obj();
                         cmd["cmd"] = json::Value::make_str("remote_voice_start");
@@ -2387,13 +2611,16 @@ int main(int argc, char** argv) {
 
     auto trigger_radio_station_play = [&](const RadioStation& st,
                                           bool open_ui,
-                                          bool set_provider_flag,
+                                          bool /*set_provider_flag*/,
                                           bool wait_ready,
-                                          MusicPlaybackState* out_snap) -> bool {
+                                          MusicPlaybackState* out_snap,
+                                          const std::atomic<bool>* abort = nullptr) -> bool {
+        if (g_stop.load() || (abort && abort->load())) return false;
+        // Playback does not change the separately persisted default service.
         internet_radio.set_last_played(st);
-        if (set_provider_flag) spotify_music.set_provider("radio");
         spotify_music.pause_if_playing();
         if (!ensure_launcher_service_udp(8086)) return false;
+        if (g_stop.load() || (abort && abort->load())) return false;
 
         uint64_t prev_seq = 0;
         std::string prev_tid;
@@ -2420,7 +2647,7 @@ int main(int argc, char** argv) {
             auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
             uint64_t seen_seq = prev_seq;
             bool saw_buf = false;
-            while (!g_stop.load() && std::chrono::steady_clock::now() < deadline) {
+            while (!g_stop.load() && !(abort && abort->load()) && std::chrono::steady_clock::now() < deadline) {
                 MusicPlaybackState cur;
                 {
                     std::lock_guard<std::mutex> lk(music_mu);
@@ -2507,34 +2734,502 @@ int main(int argc, char** argv) {
 
     std::atomic<int64_t> speech_ready_until{0};
     AssistantCallbacks acb;
+
+    acb.stop_remote_capture = [&]() {
+        json::Value cmd = json::Value::make_obj();
+        cmd["cmd"] = json::Value::make_str("remote_voice_stop");
+        send_udp_json(8086, cmd.dump(-1));
+    };
+    acb.play_pcm = [&](const int16_t* samples, size_t frames, int rate, int ch, uint32_t hold_id) {
+        // hold=true: a streamed reply keeps the stream open through short underruns
+        audio.play_pcm(samples, frames, rate, ch, /*hold=*/true, hold_id);
+    };
+    acb.clear_playback = [&]() {
+        send_udp_json(8086,R"({"cmd":"local_silence"})");
+        audio.clear_playback_queue();
+    };
+    acb.is_playback_or_tail_active = [&]() -> bool {
+        return audio.is_playback_or_tail_active();
+    };
+    acb.played_hold_frames_48k = [&](uint32_t hold_id) -> uint64_t {
+        return audio.played_hold_frames_48k(hold_id);
+    };
+    acb.total_hold_written_48k = [&]() -> uint64_t {
+        return audio.total_hold_written_48k();
+    };
+    acb.is_alarm_ringing = [&]() -> bool {
+        std::lock_guard<std::mutex> lk(alarm_mu);
+        return alarm_ringing;
+    };
+    acb.play_wake_chime = [&]() {
+        bool ringing = false;
+        {
+            std::lock_guard<std::mutex> lk(alarm_mu);
+            ringing = alarm_ringing;
+        }
+        if (ringing) audio.clear_playback_queue();
+        audio.play_wake_chime();
+    };
+    acb.play_error_chime = [&]() {
+        audio.play_error_chime();
+    };
+    acb.set_visual_state = [&](VoiceVisualState vst) {
+        leds.set_voice_state(vst);
+        bool should_duck = (vst == VoiceVisualState::Listening ||
+                            vst == VoiceVisualState::Thinking ||
+                            vst == VoiceVisualState::Speaking);
+        set_music_duck(should_duck);
+    };
+    acb.show_screen_text = [&](const std::string& txt, uint8_t r, uint8_t g, uint8_t b, int dur) {
+        leds.trigger_screen_text(txt, r, g, b, dur);
+    };
+    acb.broadcast_event = [&](const json::Value& evt) {
+        if (http.ws_client_count() > 0) {
+            http.broadcast_ws_text(evt.dump(-1));
+        }
+        json::Value u = evt;
+        u["cmd"] = json::Value::make_str("assistant_event");
+        send_udp_json(8086, u.dump(-1));
+
+        // Host API v3: forward transcripts/state to subscribed plugins (persona memory, alerts).
+        const std::string ekind = evt.get("kind") ? evt.get("kind")->as_str() : "";
+        if (ekind == "message") {
+            json::Value p = json::Value::make_obj();
+            p["role"] = evt.get("role") ? *evt.get("role") : json::Value::make_str("");
+            p["text"] = evt.get("text") ? *evt.get("text") : json::Value::make_str("");
+            plugins.dispatch_event("assistant.transcript", p);
+        } else if (ekind == "state") {
+            plugins.dispatch_event("assistant.state", evt);
+        }
+        plugins.dispatch_event("assistant.event", evt);
+    };
+    auto execute_yandex_music = [&](const json::Value& args,const std::atomic<bool>* abort)->json::Value {
+        using json::Value;Value res=Value::make_obj();
+        if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
+
+            std::string act = args.get("action") ? args.get("action")->as_str() : "";
+            std::string query = args.get("query") ? args.get("query")->as_str() : "";
+            std::string mood = args.get("mood") ? args.get("mood")->as_str("any") : "any";
+            bool open_ui = args.get("open_ui") ? args.get("open_ui")->as_bool(false) : false;
+
+            const auto track_title = music::str(args, "trackTitle");
+            const auto artist = music::str(args, "artist");
+            if (query.empty()) {
+                query = artist.empty() ? track_title : track_title.empty() ? artist : artist + " - " + track_title;
+            }
+            if ((act == "play_query" || act == "play_my_wave") &&
+                is_liked_music_query(query, track_title, artist)) act = "play_liked";
+
+            if (act == "like") {
+                leds.trigger_task_icon("heart", 255, 72, 110, 4800);
+            }
+
+            if (act == "open") {
+                bool udp_ok = ensure_launcher_service_udp(8086);
+                Value payload = Value::make_obj();
+                payload["cmd"] = Value::make_str("launch_music");
+                const bool opened = udp_ok
+                    ? send_udp_json(8086, payload.dump(-1))
+                    : spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity"});
+                res["ok"] = Value::make_bool(opened);
+                res["confirmed"] = Value::make_bool(opened);
+                res["opened"] = Value::make_bool(opened);
+                res["action"] = Value::make_str("open");
+                res["music"] = get_music_json();
+                res["stopSession"] = Value::make_bool(true);
+                return finalize_music_reply(std::move(res));
+            }
+
+            if (act == "play_my_wave" || act == "play_query" || act == "play_liked") {
+                if (!ensure_launcher_service_udp(8086)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("StationAudioService (UDP 8086) did not respond");
+                    return finalize_music_reply(std::move(res));
+                }
+                if (act == "play_query" && query.empty()) {
+                    act = "play_my_wave";
+                }
+                uint64_t prev_seq = 0;
+                std::string prev_track_id;
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    prev_seq = music_state.seq;
+                    prev_track_id = music_state.track_id;
+                }
+
+                Value payload = Value::make_obj();
+                if (act == "play_my_wave") {
+                    payload["cmd"] = Value::make_str("play_my_wave");
+                    payload["mood"] = Value::make_str(mood.empty() ? "any" : mood);
+                    payload["openUi"] = Value::make_bool(open_ui);
+                } else if (act == "play_query") {
+                    payload["cmd"] = Value::make_str("play_query");
+                    const bool podcast = args.get("podcast") && args.get("podcast")->as_bool(false);
+                    const bool says_podcast = contains_case_insensitive(query, "подкаст") || contains_case_insensitive(query, "podcast");
+                    payload["query"] = Value::make_str(podcast && !says_podcast ? "подкаст " + query : query);
+                    if (!track_title.empty()) payload["trackTitle"] = Value::make_str(track_title);
+                    if (!artist.empty()) payload["artist"] = Value::make_str(artist);
+                    payload["openUi"] = Value::make_bool(open_ui);
+                } else {
+                    payload["cmd"] = Value::make_str("music_action");
+                    payload["service"] = Value::make_str("yandex");
+                    payload["action"] = Value::make_str("PLAY_LIKED");
+                }
+                if (!send_udp_json(8086, payload.dump(-1))) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Не удалось отправить команду плееру");
+                    return finalize_music_reply(std::move(res));
+                }
+
+                MusicPlaybackState cur;
+                uint64_t seen_seq = prev_seq;
+                bool saw_buffering = false;
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+                while (!g_stop.load() && !(abort && abort->load()) && std::chrono::steady_clock::now() < deadline) {
+                    {
+                        std::lock_guard<std::mutex> lk(music_mu);
+                        cur = music_state;
+                    }
+                    if (cur.seq > seen_seq) {
+                        seen_seq = cur.seq;
+                        if (cur.buffering) {
+                            saw_buffering = true;
+                        } else if (!cur.error.empty()) {
+                            break;
+                        } else if (saw_buffering && cur.playing && !cur.title.empty()) {
+                            break;
+                        } else if (!cur.track_id.empty() && cur.track_id != prev_track_id && cur.playing) {
+                            break;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                }
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    cur = music_state;
+                }
+
+                bool auth_req = (cur.error.rfind("AUTH_REQUIRED:", 0) == 0);
+                std::string err_clean = cur.error;
+                if (auth_req) {
+                    err_clean = err_clean.substr(strlen("AUTH_REQUIRED:"));
+                    while (!err_clean.empty() && err_clean.front() == ' ') err_clean.erase(err_clean.begin());
+                }
+                // An old track / missing status update is not proof that this request succeeded.
+                const bool confirmed = cur.seq > prev_seq && cur.source != "radio" && cur.playing && !cur.paused && !cur.buffering;
+                res["confirmed"] = Value::make_bool(confirmed);
+                if (err_clean.empty() && !confirmed) err_clean = "Не удалось подтвердить запуск музыки";
+                bool has_err = !err_clean.empty();
+                res["ok"] = Value::make_bool(!has_err);
+                res["action"] = Value::make_str(act);
+                res["playing"] = Value::make_bool(cur.playing);
+                res["buffering"] = Value::make_bool(cur.buffering);
+                res["source"] = Value::make_str(cur.source_label);
+                res["hasAuth"] = Value::make_bool(cur.has_auth);
+                res["authRequired"] = Value::make_bool(auth_req);
+                if (!cur.track_id.empty()) {
+                    res["trackId"] = Value::make_str(cur.track_id);
+                    res["title"] = Value::make_str(cur.title);
+                    res["artist"] = Value::make_str(cur.artist);
+                    if (!cur.album.empty()) res["album"] = Value::make_str(cur.album);
+                }
+                if (!cur.codec_label.empty()) res["codec"] = Value::make_str(cur.codec_label);
+                if (has_err) res["error"] = Value::make_str(err_clean);
+                if (!auth_req) {
+                    res["stopSession"] = Value::make_bool(true);
+                }
+                return finalize_music_reply(std::move(res));
+            }
+
+            if(act=="seek") {
+                MusicPlaybackState before;{std::lock_guard<std::mutex> lk(music_mu);before=music_state;}
+                const auto* seconds=args.get("seconds");
+                if(!seconds||!seconds->is_num())return music::error("invalid_seconds","Нужно указать время перемотки");
+                const bool relative = music::str(args, "mode") == "relative";
+                const int64_t value = seconds->as_i64();
+                if (relative ? (value < -600 || value > 600) : (value < 0 || value > 36000))
+                    return music::error("unsupported_seek_range", "Значение вне диапазона перемотки");
+                if (!is_udp_port_bound(8086)) return music::error("player_unavailable", "Плеер Яндекс недоступен");
+                if (relative && value == 0) return music::error("invalid_seconds", "Укажите ненулевое смещение");
+                Value payload = Value::make_obj();
+                payload["cmd"] = Value::make_str("music_action");
+                payload["service"] = Value::make_str("yandex");
+                payload["action"] = Value::make_str(relative ? "SEEK_BY" : "SEEK_TO");
+                payload["seconds"] = Value::make_int(value);
+                if(!send_udp_json(8086,payload.dump()))return music::error("command_failed","Не удалось передать перемотку");
+                const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                const int64_t expected=std::max<int64_t>(0,(relative ? before.position_ms : 0)+value*1000LL);
+                do{MusicPlaybackState after;{std::lock_guard<std::mutex> lk(music_mu);after=music_state;}
+                    if(after.seq>before.seq && after.source!="radio" && after.error.empty() && after.track_id==before.track_id && std::abs(after.position_ms-expected)<2500){res["ok"]=Value::make_bool(true);res["confirmed"]=Value::make_bool(true);return res;}
+                    if(abort&&abort->load())break;std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }while(std::chrono::steady_clock::now()<end);
+                return music::error("outcome_unconfirmed","Плеер не подтвердил перемотку");
+            }
+            const bool shuffle_action = act == "shuffle" || act == "shuffle_on" || act == "shuffle_off";
+            std::string player_act;
+            if (act == "play_pause") {
+                player_act = "PLAY_PAUSE";
+            } else if (act == "play") {
+                player_act = "RESUME";
+            } else if (act == "pause") {
+                player_act = "PAUSE";
+            } else if (act == "stop") {
+                player_act = "STOP";
+            } else if (act == "next") {
+                player_act = "NEXT";
+            } else if (act == "prev" || act == "previous") {
+                player_act = "PREV";
+            } else if (act == "like") {
+                player_act = "LIKE";
+            } else if (act == "dislike") {
+                player_act = "DISLIKE";
+            } else if (shuffle_action) {
+                player_act = act == "shuffle" ? "SHUFFLE" : act == "shuffle_on" ? "SHUFFLE_ON" : "SHUFFLE_OFF";
+            } else {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("unknown music action");
+                return finalize_music_reply(std::move(res));
+            }
+
+            if (act == "play") {
+                ensure_launcher_service_udp(8086);
+            }
+            if (is_udp_port_bound(8086)) {
+                uint64_t prev_seq = 0;
+                std::string prev_track_id;
+                bool prev_liked = false, prev_shuffle = false;
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    prev_seq = music_state.seq;
+                    prev_track_id = music_state.track_id;
+                    prev_liked = music_state.liked;
+                    prev_shuffle = music_state.shuffle;
+                }
+                Value payload = Value::make_obj();
+                payload["cmd"] = Value::make_str("music_action");
+                    payload["service"] = Value::make_str("yandex");
+                payload["action"] = Value::make_str(player_act);
+                if (!send_udp_json(8086, payload.dump(-1))) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Не удалось отправить команду плееру");
+                    return finalize_music_reply(std::move(res));
+                }
+
+                const bool target_shuffle = act == "shuffle" ? !prev_shuffle : act == "shuffle_on";
+                if (act == "next" || act == "prev" || act == "dislike" || act == "like" || shuffle_action) {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
+                    MusicPlaybackState cur;
+                    while (!g_stop.load() && !(abort && abort->load()) && std::chrono::steady_clock::now() < deadline) {
+                        {
+                            std::lock_guard<std::mutex> lk(music_mu);
+                            cur = music_state;
+                        }
+                        if (cur.seq > prev_seq) {
+                            if (shuffle_action) {
+                                if (cur.shuffle == target_shuffle || !cur.error.empty()) break;
+                            } else if (act == "like") {
+                                if (cur.liked != prev_liked || !cur.error.empty()) break;
+                            } else if ((!cur.buffering && cur.track_id != prev_track_id) || !cur.error.empty()) {
+                                break;
+                            }
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                    }
+                }
+                MusicPlaybackState snap;
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    snap = music_state;
+                }
+                bool auth_req = (snap.error.rfind("AUTH_REQUIRED:", 0) == 0);
+                res["ok"] = Value::make_bool(snap.error.empty());
+                res["backend"] = Value::make_str("native_udp");
+                res["action"] = Value::make_str(act);
+                if (!snap.title.empty()) {
+                    res["title"] = Value::make_str(snap.title);
+                    res["artist"] = Value::make_str(snap.artist);
+                }
+                res["playing"] = Value::make_bool(snap.playing);
+                res["liked"] = Value::make_bool(snap.liked);
+                res["shuffle"] = Value::make_bool(snap.shuffle);
+                res["positionMs"] = Value::make_int(snap.position_ms);
+                if (shuffle_action) res["confirmed"] = Value::make_bool(snap.source != "radio" && snap.seq > prev_seq &&
+                    snap.shuffle == target_shuffle && snap.error.empty());
+                if (act == "like") res["confirmed"] = Value::make_bool(snap.source != "radio" && snap.seq > prev_seq && snap.liked && snap.error.empty());
+                res["authRequired"] = Value::make_bool(auth_req);
+                if (!snap.error.empty()) res["error"] = Value::make_str(snap.error);
+                return finalize_music_reply(std::move(res));
+            }
+            // Do not dispatch a global toggle to an unrelated Android player
+            // when the explicitly addressed Yandex service is unavailable.
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("player service unavailable");
+            return finalize_music_reply(std::move(res));
+
+    };
+    auto station_music_status = [&](bool radio, const std::atomic<bool>* abort) -> json::Value {
+        using json::Value;
+        if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
+        MusicPlaybackState snap;
+        { std::lock_guard<std::mutex> lk(music_mu); snap = music_state; }
+        Value out = Value::make_obj();
+        out["ok"] = Value::make_bool(true);
+        out["available"] = Value::make_bool(radio || snap.has_auth);
+        out["playerId"] = Value::make_str(radio ? "station-radio" : "station-yandex");
+        out["state"] = Value::make_str("idle");
+        if ((snap.source == "radio") != radio) return out;
+        if (snap.buffering) return music::error("player_buffering", "Плеер ещё загружает запись");
+        // Upstream tickers stop while paused; a retained pause is valid until a
+        // subsequent snapshot/service shutdown, not only for five seconds.
+        if ((snap.playing || snap.paused) &&
+            (!is_udp_port_bound(8086) || (snap.playing && steady_ms_now() - snap.updated_ms > 5000)))
+            return music::error("player_state_stale", "Плеер не подтвердил текущее состояние");
+        out["state"] = Value::make_str(snap.playing ? "playing" : snap.paused ? "paused" : "idle");
+        out["itemId"] = Value::make_str(snap.track_id);
+        out["title"] = Value::make_str(snap.title);
+        out["artist"] = Value::make_str(snap.artist);
+        return out;
+    };
+    auto music_registry = [&]() -> std::vector<music::Service> {
+        using json::Value;
+        std::vector<music::Service> all;
+        music::Service y;
+        y.id = "yandex"; y.name = "Яндекс Музыка";
+        y.aliases = {"Яндекс", "яндекс", "Яндекс Музыка", "яндекс музыка"};
+        y.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek", "shuffle", "shuffle_on", "shuffle_off"};
+        y.status = [&](const std::atomic<bool>* abort) { return station_music_status(false, abort); };
+        y.execute = [&](const std::string&, const Value& args, const std::atomic<bool>* abort) {
+            return execute_yandex_music(args, abort);
+        };
+        all.push_back(y);
+        music::Service sp;
+        sp.id = "spotify"; sp.name = "Spotify"; sp.aliases = {"спотифай", "Спотифай"};
+        sp.actions = {"play_my_wave", "play_query", "play_liked", "queue_query", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "seek"};
+        sp.status = [&](const std::atomic<bool>* abort) { return spotify_music.music_status(abort); };
+        sp.execute = [&](const std::string& action, const Value& args, const std::atomic<bool>* abort) {
+            auto result = spotify_music.music_command(action, args, abort);
+            if (music::success(result) && music::field(result, "started").as_bool() &&
+                !music::field(result, "opened").as_bool()) {
+                const auto state = spotify_music.music_status(abort);
+                if (music::success(state) && music::str(state, "state") == "playing" && !(abort && abort->load()))
+                    send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+            }
+            return result;
+        };
+        all.push_back(sp);
+        music::Service radio;
+        radio.id = "radio"; radio.name = "Интернет-радио"; radio.aliases = {"радио", "Радио", "интернет-радио"};
+        radio.actions = {"play_my_wave", "play_query", "play", "play_pause", "pause", "stop", "next", "prev", "open"};
+        radio.status = [&](const std::atomic<bool>* abort) { return station_music_status(true, abort); };
+        radio.execute = [&](const std::string& action, const Value& args, const std::atomic<bool>* abort) -> Value {
+            if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
+            bool sent = false;
+            if (action == "play_my_wave" || action == "play_query" || action == "next" || action == "prev") {
+                RadioStation target;
+                if (action == "next" || action == "prev") {
+                    const auto adjacent = internet_radio.adjacent_station(current_radio_station_id(), action == "next" ? 1 : -1, false);
+                    if (!adjacent) return music::error("station_not_found", "Нет доступных радиостанций");
+                    target = *adjacent;
+                } else {
+                    std::string error;
+                    if (!resolve_radio_target(music::str(args, "id"), music::str(args, "url"), music::str(args, "name"),
+                                              music::str(args, "genre"), music::str(args, "query"), true, target, error))
+                        return music::error("station_not_found", error);
+                }
+                sent = trigger_radio_station_play(target, music::field(args, "open_ui").as_bool(), false, false, nullptr, abort);
+            } else if (action == "open") {
+                sent = ensure_launcher_service_udp(8086) && !(abort && abort->load()) && send_udp_json(8086, "{\"cmd\":\"launch_radio\"}");
+            } else {
+                const auto before = station_music_status(true, abort);
+                if (!music::success(before) || music::str(before, "state") == "idle")
+                    return music::error("no_active_player", "Нет активного радио. Назовите радиостанцию");
+                Value payload = Value::make_obj();
+                payload["cmd"] = Value::make_str("radio_action");
+                const char* command = action == "play" ? "RESUME" : action == "play_pause" ? "PLAY_PAUSE" :
+                                      action == "pause" ? "PAUSE" : "STOP";
+                payload["action"] = Value::make_str(command);
+                sent = is_udp_port_bound(8086) && !(abort && abort->load()) && send_udp_json(8086, payload.dump(-1));
+            }
+            if (!sent) return music::error("radio_command_failed", "Не удалось передать команду радио");
+            Value out = Value::make_obj();
+            out["ok"] = Value::make_bool(true);
+            // Playback is confirmed from subsequent radio state by the router.
+            out["confirmed"] = Value::make_bool(action == "open");
+            if (action == "open") out["opened"] = Value::make_bool(true);
+            return out;
+        };
+        all.push_back(radio);
+        for(const auto& rec:plugins.get_music_services().arr_val){
+            music::Service svc;svc.id=music::str(rec,"id");svc.name=music::str(rec,"name");svc.revision=music::str(rec,"revision");
+            for(const auto& alias:music::field(rec,"aliases").arr_val)svc.aliases.push_back(alias.as_str());
+            auto bindings = music::field(rec, "actions");
+            // Keep the reverse tool lookup unambiguous. A single shuffle binding
+            // also supports explicit on/off requests through the dispatcher.
+            if (const auto* shuffle = bindings.get("shuffle")) {
+                const auto tool = *shuffle;
+                if (!bindings.get("shuffle_on")) bindings["shuffle_on"] = tool;
+                if (!bindings.get("shuffle_off")) bindings["shuffle_off"] = tool;
+            }
+            for (const auto& a : bindings.obj_val) svc.actions.insert(a.first);
+            auto unwrap=music::unwrap_plugin_result;
+            const auto status_tool=music::str(rec,"statusTool");
+            svc.status=[&,status_tool,unwrap](const std::atomic<bool>* abort){return unwrap(plugins.execute_tool(status_tool,Value::make_obj(),abort));};
+            svc.execute=[&,bindings,unwrap](const std::string& action,const Value& args,const std::atomic<bool>* abort){
+                auto tool=bindings.get(action);if(!tool)return music::error("unsupported_action","Команда не поддерживается плагином");
+                if (action == "shuffle" || action == "shuffle_on" || action == "shuffle_off") {
+                    auto params = args;
+                    params.obj_val.erase("toggle");
+                    if (action != "shuffle") params["enabled"] = Value::make_bool(action == "shuffle_on");
+                    else if (!args.get("enabled")) params["toggle"] = Value::make_bool(true);
+                    else if (!args.get("enabled")->is_bool())
+                        return music::error("invalid_shuffle", "Параметр enabled должен быть логическим");
+                    return unwrap(plugins.execute_tool(tool->as_str(), params, abort));
+                }
+                return unwrap(plugins.execute_tool(tool->as_str(),args,abort));};all.push_back(svc);
+        }return all;
+    };
+    music::Router music_router("/data/local/openstation/music-selection.json",spotify_music.legacy_provider(),music_registry);
+    acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
+        auto result=music_router.short_command(action,dialogue_context,abort);
+        LOGI("MusicRouter","Short command action=%s handled=%d service=%s ok=%d",
+             action.c_str(),music::field(result,"handled").as_bool(),music::str(result,"service").c_str(),music::success(result));
+        return result;
+    };
     acb.quick_command = [&](const QuickAction& action) {
         const auto command = action.command;
+        if (command == QuickCommand::None) return;
+        // Acknowledge recognition before routing/network work, not completion.
+        LOGI("Assistant", "Quick command recognized: command=%d; playing acknowledgement",
+             static_cast<int>(command));
+        audio.play_quick_command_chime();
+        auto feedback = [&](bool ok) {
+            LOGI("Assistant", "Quick command feedback: command=%d result=%s",
+                 static_cast<int>(command), ok ? "success" : "error");
+            if (!ok) audio.play_error_chime();
+        };
         if (command == QuickCommand::Home) {
-            uinput.send_android_action("home");
+            feedback(uinput.send_android_action("home"));
             return;
         }
         if (command == QuickCommand::RadioPlay) {
             RadioStation st;
             std::string err;
-            if (resolve_radio_target("", "", "", "", action.query, true, st, err)) {
+            const bool sent = resolve_radio_target("", "", "", "", action.query, true, st, err) &&
                 trigger_radio_station_play(st, false, true, false, nullptr);
-            }
+            feedback(sent);
             return;
         }
         if (command == QuickCommand::RadioNext || command == QuickCommand::RadioPrev) {
             const int delta = (command == QuickCommand::RadioNext) ? 1 : -1;
-            if (auto next_st = internet_radio.adjacent_station(current_radio_station_id(), delta, false)) {
-                trigger_radio_station_play(*next_st, false, true, false, nullptr);
-            }
+            auto next_st = internet_radio.adjacent_station(current_radio_station_id(), delta, false);
+            feedback(next_st && trigger_radio_station_play(*next_st, false, true, false, nullptr));
             return;
         }
         if (command == QuickCommand::RadioStop) {
-            if (is_udp_port_bound(8086)) {
-                auto payload = json::Value::make_obj();
-                payload["cmd"] = json::Value::make_str("radio_action");
-                payload["action"] = json::Value::make_str("STOP");
-                send_udp_json(8086, payload.dump(-1));
-            }
+            auto payload = json::Value::make_obj();
+            payload["cmd"] = json::Value::make_str("radio_action");
+            payload["action"] = json::Value::make_str("STOP");
+            feedback(is_udp_port_bound(8086) && send_udp_json(8086, payload.dump(-1)));
             return;
         }
         if (command == QuickCommand::YouTube || command == QuickCommand::YouTubeSearch) {
@@ -2542,11 +3237,12 @@ int main(int argc, char** argv) {
             payload["cmd"] = json::Value::make_str("launch_youtube");
             payload["query"] = json::Value::make_str(action.query);
             payload["play"] = json::Value::make_bool(command == QuickCommand::YouTube);
-            send_udp_json(8086, payload.dump());
+            feedback(send_udp_json(8086, payload.dump()));
             return;
         }
         if (command == QuickCommand::Louder || command == QuickCommand::Quieter) {
             step_android_volume_pct(command == QuickCommand::Louder ? 10 : -10, true);
+            feedback(true);
             return;
         }
         const char* player_action = nullptr;
@@ -2567,6 +3263,7 @@ int main(int argc, char** argv) {
                 RingingAlarm stopped;
                 if (stop_ringing_alarm(stopped)) {
                     leds.trigger_flash(0, 212, 255, 350);
+                    feedback(true);
                     return;
                 }
                 player_action = "STOP";
@@ -2579,20 +3276,23 @@ int main(int argc, char** argv) {
             case QuickCommand::VideoStop: media_key = "stop"; break;
             default: return;
         }
-        bool use_music_player = false;
-        {
-            std::lock_guard<std::mutex> lock(music_mu);
-            use_music_player = music_state.playing || music_state.paused;
+        if (player_action) {
+            auto args=json::Value::make_obj();
+            args["action"]=json::Value::make_str(command==QuickCommand::Seek?"seek":media_key);
+            if(command==QuickCommand::Seek){args["mode"]=json::Value::make_str("relative");args["seconds"]=json::Value::make_int(action.seconds);}
+            auto result=music_router.execute(args,&g_stop);
+            if(music::success(result)){feedback(true);return;}
+            // No active music: preserve existing Android/video media keys. Never
+            // fall through after service failure, ambiguity or unsupported command.
+            if(music::str(result,"code")!="no_active_player"){
+                LOGW("MusicRouter","Quick command failed: %s",music::str(result,"code").c_str());
+                feedback(false);return;
+            }
         }
-        if (player_action && use_music_player && is_udp_port_bound(8086)) {
-            auto payload = json::Value::make_obj();
-            payload["cmd"] = json::Value::make_str("music_action");
-            payload["action"] = json::Value::make_str(player_action);
-            if (command == QuickCommand::Seek) payload["seconds"] = json::Value::make_int(action.seconds);
-            if (send_udp_json(8086, payload.dump())) return;
-        }
-        if (media_key) uinput.send_android_action(media_key);
+        if (media_key) feedback(uinput.send_android_action(media_key));
     };
+
+
     acb.local_command = [&](const local_voice::Intent& intent) -> std::string {
         using local_voice::Kind;
         auto duration = [](int s) {
@@ -2687,67 +3387,6 @@ int main(int argc, char** argv) {
         msg["text"]=json::Value::make_str(short_text);
         return send_udp_json(8086,msg.dump(-1));
     };
-    acb.stop_remote_capture = [&]() {
-        json::Value cmd = json::Value::make_obj();
-        cmd["cmd"] = json::Value::make_str("remote_voice_stop");
-        send_udp_json(8086, cmd.dump(-1));
-    };
-    acb.play_pcm = [&](const int16_t* samples, size_t frames, int rate, int ch) {
-        audio.play_pcm(samples, frames, rate, ch);
-    };
-    acb.clear_playback = [&]() {
-        send_udp_json(8086,R"({"cmd":"local_silence"})");
-        audio.clear_playback_queue();
-    };
-    acb.is_playback_or_tail_active = [&]() -> bool {
-        return audio.is_playback_or_tail_active();
-    };
-    acb.is_alarm_ringing = [&]() -> bool {
-        std::lock_guard<std::mutex> lk(alarm_mu);
-        return alarm_ringing;
-    };
-    acb.play_wake_chime = [&]() {
-        bool ringing = false;
-        {
-            std::lock_guard<std::mutex> lk(alarm_mu);
-            ringing = alarm_ringing;
-        }
-        if (ringing) audio.clear_playback_queue();
-        audio.play_wake_chime();
-    };
-    acb.play_error_chime = [&]() {
-        audio.play_error_chime();
-    };
-    acb.set_visual_state = [&](VoiceVisualState vst) {
-        leds.set_voice_state(vst);
-        bool should_duck = (vst == VoiceVisualState::Listening ||
-                            vst == VoiceVisualState::Thinking ||
-                            vst == VoiceVisualState::Speaking);
-        set_music_duck(should_duck);
-    };
-    acb.show_screen_text = [&](const std::string& txt, uint8_t r, uint8_t g, uint8_t b, int dur) {
-        leds.trigger_screen_text(txt, r, g, b, dur);
-    };
-    acb.broadcast_event = [&](const json::Value& evt) {
-        if (http.ws_client_count() > 0) {
-            http.broadcast_ws_text(evt.dump(-1));
-        }
-        json::Value u = evt;
-        u["cmd"] = json::Value::make_str("assistant_event");
-        send_udp_json(8086, u.dump(-1));
-
-        // Host API v3: forward transcripts/state to subscribed plugins (persona memory, alerts).
-        const std::string ekind = evt.get("kind") ? evt.get("kind")->as_str() : "";
-        if (ekind == "message") {
-            json::Value p = json::Value::make_obj();
-            p["role"] = evt.get("role") ? *evt.get("role") : json::Value::make_str("");
-            p["text"] = evt.get("text") ? *evt.get("text") : json::Value::make_str("");
-            plugins.dispatch_event("assistant.transcript", p);
-        } else if (ekind == "state") {
-            plugins.dispatch_event("assistant.state", evt);
-        }
-        plugins.dispatch_event("assistant.event", evt);
-    };
     acb.get_runtime_context = [&]() -> std::string {
         DaemonConfig c;
         {
@@ -2776,7 +3415,7 @@ int main(int argc, char** argv) {
         std::string ctx = "Текущее состояние колонки:\n";
         ctx += "- Местоположение: " + eff_city +
                (c.location.city.empty() ? " (авто по IP)" : " (указано вручную)") + "\n";
-        ctx += "- Голос: " + c.assistant.voice_name +
+        ctx += "- Голос: " + active_voice(c.assistant) +
                "; стиль часов: " + c.led_screen.clock_style +
                "; стиль визуализатора: " + c.led_screen.visualizer_style +
                "; авто-визуализатор музыки: " + std::string(c.led_screen.auto_music_visualizer ? "вкл" : "выкл") + "\n";
@@ -2795,8 +3434,9 @@ int main(int argc, char** argv) {
         }
         ctx += zigbee.get_assistant_summary();
         if (ms.playing && !ms.title.empty()) {
-            ctx += "- Сейчас играет: " + ms.artist + " — " + ms.title + "\n";
+            ctx += "- Встроенная Яндекс Музыка играет: " + ms.artist + " — " + ms.title + "\n";
         }
+        ctx += "\n" + music_router.instructions();
         {
             std::lock_guard<std::mutex> lk(alarm_mu);
             if (alarm_ringing) {
@@ -2811,7 +3451,12 @@ int main(int argc, char** argv) {
         }
         return ctx;
     };
-    acb.execute_tool = [&](const std::string& name, const json::Value& args) -> json::Value {
+    std::mutex search_sources_mu;
+    json::Value latest_search_sources = json::Value::make_obj();
+    acb.execute_tool = [&](const std::string& name, const json::Value& args,
+                           const std::atomic<bool>* abort_req) -> json::Value {
+        // Session-level cancellation (OpenAI tool budget) falls back to the daemon stop flag.
+        const std::atomic<bool>* abort = abort_req ? abort_req : &g_stop;
         using json::Value;
         Value res = Value::make_obj();
 
@@ -2820,7 +3465,48 @@ int main(int argc, char** argv) {
             std::string query = args.get("query") ? args.get("query")->as_str() : "";
             int count = args.get("count") ? args.get("count")->as_int(5) : 5;
             leds.trigger_task_icon("search", 70, 210, 255, 5000);
-            return tool_web_search(query, count, &g_stop);
+            SearchOptions options;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                options.openai_key = cfg.assistant.openai_api_key;
+                options.gemini_key = cfg.assistant.gemini_api_key;
+            }
+            if (options.openai_key.empty()) {
+                const auto status = assistant.get_status_json();
+                if (status.get("proxyActive") && status.get("proxyActive")->as_bool()) {
+                    const auto host = status.get("proxyHost") ? status.get("proxyHost")->as_str() : "";
+                    options.google_connect_host = cached_proxy_address(host);
+                    if (options.google_connect_host.empty()) {
+                        // Custom hostname fallback mirrors the Live transport. Never resolve
+                        // the smart-auto sentinel as a public hostname or bypass the route.
+                        if (!host.empty() && host != "smart-auto") options.google_connect_host = host;
+                        else {
+                            res["ok"] = Value::make_bool(false);
+                            res["error"] = Value::make_str("Маршрут поиска Gemini сейчас недоступен.");
+                            return res;
+                        }
+                    }
+                }
+            }
+            // The session keeps servicing WebSocket pings while this request runs.
+            options.timeout_ms = 22000;
+            const std::string original = args.get("original_question") ? args.get("original_question")->as_str() : "";
+            auto result = grounded_web_search(options, query, original, count, abort);
+            LOGI("WebSearch", "Completed: ok=%d engine=%s elapsed_ms=%lld sources=%lld",
+                 result.get("ok") && result.get("ok")->as_bool(),
+                 result.get("engine") ? result.get("engine")->as_str().c_str() : "",
+                 static_cast<long long>(result.get("elapsedMs") ? result.get("elapsedMs")->as_int() : 0),
+                 static_cast<long long>(result.get("count") ? result.get("count")->as_int() : 0));
+            if (!(abort && abort->load()) && result.get("ok") && result.get("ok")->as_bool()) {
+                {
+                    std::lock_guard<std::mutex> lk(search_sources_mu);
+                    latest_search_sources = result;
+                }
+                auto event = result;
+                event["type"] = Value::make_str("search_sources");
+                http.broadcast_ws_text(event.dump());
+            }
+            return result;
         }
 
         if (name == "get_weather") {
@@ -2839,7 +3525,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (city.empty() && fb_city.empty() && fb_lat == 0.0 && fb_lon == 0.0 && auto_det) {
-                GeoLocationResult geo = detect_location_by_ip(&g_stop);
+                GeoLocationResult geo = detect_location_by_ip(abort);
                 if (geo.ok) {
                     fb_city = geo.city;
                     fb_lat = geo.lat;
@@ -2861,7 +3547,7 @@ int main(int argc, char** argv) {
                     push_style_sync_to_launcher(c);
                 }
             }
-            Value wres = tool_get_weather(city, days, fb_lat, fb_lon, fb_city, &g_stop);
+            Value wres = tool_get_weather(city, days, fb_lat, fb_lon, fb_city, abort);
             if (wres.get("ok") && wres.get("ok")->as_bool(false)) {
                 trigger_weather_visuals(wres, true);
             }
@@ -2873,7 +3559,7 @@ int main(int argc, char** argv) {
             bool raw = args.get("raw") ? args.get("raw")->as_bool(false) : false;
             int max_chars = args.get("max_chars") ? args.get("max_chars")->as_int(6000) : 6000;
             leds.trigger_task_icon("browser", 70, 210, 255, 4500);
-            return tool_fetch_url(url, raw, max_chars, &g_stop);
+            return tool_fetch_url(url, raw, max_chars, abort);
         }
 
         if (name == "http_request") {
@@ -2882,7 +3568,7 @@ int main(int argc, char** argv) {
             std::string body = args.get("body") ? args.get("body")->as_str() : "";
             std::string headers_json = args.get("headers_json") ? args.get("headers_json")->as_str() : "";
             bool insecure = args.get("insecure") ? args.get("insecure")->as_bool(false) : false;
-            return tool_http_request(url, method, body, headers_json, insecure, &g_stop);
+            return tool_http_request(url, method, body, headers_json, insecure, abort);
         }
 
         // --- System & Root Speaker Control ---
@@ -2908,7 +3594,7 @@ int main(int argc, char** argv) {
             res["headphonePlugged"] = Value::make_bool(inputs.headphone_plugged());
             res["micMuted"] = Value::make_bool(c.audio.mic_muted);
             res["micSensitivity"] = Value::make_int(c.audio.mic_sensitivity);
-            res["voiceName"] = Value::make_str(c.assistant.voice_name);
+            res["voiceName"] = Value::make_str(active_voice(c.assistant));
             res["clockStyle"] = Value::make_str(c.led_screen.clock_style);
             res["visualizerStyle"] = Value::make_str(c.led_screen.visualizer_style);
             res["autoMusicVisualizer"] = Value::make_bool(c.led_screen.auto_music_visualizer);
@@ -3012,6 +3698,9 @@ int main(int argc, char** argv) {
                 return res;
             }
             int timeout_sec = args.get("timeout_sec") ? std::clamp(args.get("timeout_sec")->as_int(12), 1, 60) : 12;
+            // A session-level abort flag means an OpenAI session: its WebSocket keepalive
+            // survives no long tool, so cap the command at the 10 s tool budget.
+            if (abort_req) timeout_sec = std::min(timeout_sec, 10);
             leds.trigger_task_icon("terminal", 72, 240, 165, 5500);
             LOGI("agent", "shell_exec (timeout=%ds): %s", timeout_sec, command.c_str());
             ShellResult sr = run_shell_with_timeout(command, timeout_sec, 16384);
@@ -3044,6 +3733,7 @@ int main(int argc, char** argv) {
                 return res;
             }
             int timeout_sec = args.get("timeout_sec") ? std::clamp(args.get("timeout_sec")->as_int(15), 1, 60) : 15;
+            if (abort_req) timeout_sec = std::min(timeout_sec, 10);  // OpenAI session: 10 s tool budget
             if (cmd.rfind("adb ", 0) == 0 || cmd == "adb") {
                 cmd = trim_ws_copy(cmd.size() > 3 ? cmd.substr(4) : "");
                 if (cmd.rfind("-s ", 0) == 0) {
@@ -3159,6 +3849,29 @@ int main(int argc, char** argv) {
         }
 
         // --- Audio, EQ & Sound Alerts ---
+        // Private operation selected from the final transcript, never a model tool.
+        if (name == "__voice_volume") {
+            const auto* absolute=args.get("percent");
+            const auto* delta=args.get("deltaPercent");
+            if ((absolute && delta) || (!absolute && !delta) ||
+                (absolute && !absolute->is_num()) || (delta && !delta->is_num())) {
+                res["ok"]=Value::make_bool(false);
+                res["error"]=Value::make_str("invalid volume command");
+                return res;
+            }
+            if(abort && abort->load()) {
+                res["ok"]=Value::make_bool(false);
+                res["error"]=Value::make_str("session aborted");
+                return res;
+            }
+            const int applied=absolute?set_android_volume_pct(std::clamp(absolute->as_int(),0,100),true)
+                :step_android_volume_pct(std::clamp(delta->as_int(),-100,100),true);
+            res["ok"]=Value::make_bool(true);
+            res["volumePercent"]=Value::make_int(applied);
+            res["silent"]=Value::make_bool(true);
+            res["stopSession"]=Value::make_bool(true);
+            return res;
+        }
         if (name == "set_volume") {
             if (const auto* dir = args.get("direction"); dir && dir->is_str()) {
                 std::string d = dir->as_str();
@@ -3318,18 +4031,28 @@ int main(int argc, char** argv) {
 
             DaemonConfig c;
             std::string chosen;
+            bool changed = true;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                chosen = normalize_voice_name(req_voice, cfg.assistant.voice_name);
-                cfg.assistant.voice_name = chosen;
+                if (cfg.assistant.mode == "openai") {
+                    // OpenAI has its own voice catalogue; the Gemini normaliser would
+                    // map "male" to Puck and the allow-list would then fall back to marin.
+                    chosen = normalize_openai_voice(req_voice, cfg.assistant.openai_voice);
+                    changed = chosen != cfg.assistant.openai_voice;
+                    cfg.assistant.openai_voice = chosen;
+                } else {
+                    chosen = normalize_voice_name(req_voice, cfg.assistant.voice_name);
+                    cfg.assistant.voice_name = chosen;
+                }
                 cfg.sanitize_and_validate();
                 c = cfg;
             }
             assistant.update_config(c.assistant);
             save_cfg(c);
             res["ok"] = Value::make_bool(true);
-            res["voice"] = Value::make_str(c.assistant.voice_name);
-            res["reloadVoice"] = Value::make_bool(true);
+            res["voice"] = Value::make_str(active_voice(c.assistant));
+            // A reconnect is a new paid session for OpenAI: only when the voice really changed.
+            res["reloadVoice"] = Value::make_bool(c.assistant.mode == "openai" ? changed : true);
             return res;
         }
 
@@ -3441,7 +4164,7 @@ int main(int argc, char** argv) {
                 c = cfg;
             }
             if (run_auto) {
-                GeoLocationResult geo = detect_location_by_ip(&g_stop);
+                GeoLocationResult geo = detect_location_by_ip(abort);
                 if (geo.ok) {
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     cfg.location.resolved_city = geo.city;
@@ -3737,7 +4460,7 @@ int main(int argc, char** argv) {
                 RingingAlarm stopped_ring;
                 const bool stopped_active = stop_ringing_alarm(stopped_ring);
                 std::string target = args.get("target") ? args.get("target")->as_str() : "";
-                int removed = timers.cancel_timer(target);
+                int removed = stopped_active && target.empty() ? 0 : timers.cancel_timer(target);
                 if (removed > 0 || stopped_active) leds.trigger_task_icon("check", 72, 238, 145, 3600);
                 res["ok"] = Value::make_bool(removed > 0 || stopped_active);
                 res["removed"] = Value::make_int(removed);
@@ -3850,297 +4573,31 @@ int main(int argc, char** argv) {
         }
 
         if (name == "music_control") {
-            std::string act = args.get("action") ? args.get("action")->as_str() : "";
-            std::string query = args.get("query") ? args.get("query")->as_str() : "";
-            std::string mood = args.get("mood") ? args.get("mood")->as_str("any") : "any";
-            std::string track_title = args.get("trackTitle") ? args.get("trackTitle")->as_str() : "";
-            std::string artist = args.get("artist") ? args.get("artist")->as_str() : "";
-            bool open_ui = args.get("open_ui") ? args.get("open_ui")->as_bool(false) : false;
-
-            const auto* provider_arg = args.get("provider");
-            const auto provider = provider_arg ? provider_arg->as_str() : "";
-            if (provider == "spotify" || (provider.empty() && act != "open" && spotify_music.selected())) {
-                const auto response = spotify_music.voice_command(args);
-                json::Parser::parse(std::string(response.body.begin(), response.body.end()), res);
-                const bool ok = response.status == 200;
-                res["ok"] = Value::make_bool(ok);
-                res["source"] = Value::make_str("spotify");
-                res["action"] = Value::make_str(act);
-                const auto* started = res.get("started");
-                const auto* opened = res.get("opened");
-                if (ok && ((started && started->as_bool()) || (opened && opened->as_bool()))) {
-                    spotify_music.set_provider("spotify");
-                    if (started && started->as_bool())
-                        send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
-                }
-                if (ok && (act == "next" || act == "prev" || act == "previous" ||
-                           act == "pause" || act == "stop" || act == "seek")) {
-                    if (act == "seek") res["silent"] = Value::make_bool(true);
-                    res["stopSession"] = Value::make_bool(true);
-                }
-                return res;
-            }
-
-            if (query.empty() && (!track_title.empty() || !artist.empty())) {
-                if (!artist.empty() && !track_title.empty()) {
-                    query = artist + " - " + track_title;
-                } else {
-                    query = !track_title.empty() ? track_title : artist;
+            auto routed_args = args;
+            const auto service = music::str(args, "service");
+            const auto provider = music::str(args, "provider");
+            if (!service.empty() && !provider.empty() && service != provider)
+                return music::error("ambiguous_service", "Указаны разные музыкальные сервисы");
+            if (service.empty() && !provider.empty())
+                routed_args["service"] = Value::make_str(provider);
+            // The upstream voice contract uses seconds for offsets and position_sec
+            // for absolute positions. Internally all music services use mode + seconds.
+            if (music::str(args, "action") == "seek") {
+                if (const auto* position = args.get("position_sec")) {
+                    if (!position->is_num() || position->as_i64() < 0)
+                        return music::error("invalid_seconds", "Неверная позиция перемотки");
+                    routed_args["mode"] = Value::make_str("absolute");
+                    routed_args["seconds"] = *position;
+                    routed_args.obj_val.erase("position_sec");
+                } else if (music::str(args, "mode").empty()) {
+                    routed_args["mode"] = Value::make_str("relative");
                 }
             }
-            if ((act == "play_query" || act == "play_my_wave") &&
-                is_liked_music_query(query, track_title, artist)) {
-                act = "play_liked";
-            }
-
-            if (act == "like") {
-                leds.trigger_task_icon("heart", 255, 72, 110, 4800);
-            }
-
-            if (act == "open") {
-                bool udp_ok = ensure_launcher_service_udp(8086);
-                Value payload = Value::make_obj();
-                payload["cmd"] = Value::make_str("launch_music");
-                if (udp_ok) {
-                    send_udp_json(8086, payload.dump(-1));
-                } else {
-                    spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity"});
-                }
-                res["ok"] = Value::make_bool(true);
-                res["action"] = Value::make_str("open");
-                res["music"] = get_music_json();
-                res["stopSession"] = Value::make_bool(true);
-                return res;
-            }
-
-            if (act == "play_my_wave" || act == "play_query" || act == "play_liked") {
-                if (!ensure_launcher_service_udp(8086)) {
-                    res["ok"] = Value::make_bool(false);
-                    res["error"] = Value::make_str("StationAudioService (UDP 8086) did not respond");
-                    return res;
-                }
-                if (act == "play_query" && query.empty()) {
-                    act = "play_my_wave";
-                }
-                uint64_t prev_seq = 0;
-                std::string prev_track_id;
-                {
-                    std::lock_guard<std::mutex> lk(music_mu);
-                    prev_seq = music_state.seq;
-                    prev_track_id = music_state.track_id;
-                }
-
-                Value payload = Value::make_obj();
-                if (act == "play_my_wave") {
-                    payload["cmd"] = Value::make_str("play_my_wave");
-                    payload["mood"] = Value::make_str(mood.empty() ? "any" : mood);
-                    payload["openUi"] = Value::make_bool(open_ui);
-                } else if (act == "play_query") {
-                    payload["cmd"] = Value::make_str("play_query");
-                    // The launcher switches to podcast search when the query names a podcast.
-                    const bool podcast = args.get("podcast") && args.get("podcast")->as_bool(false);
-                    const bool says_podcast = query.find("подкаст") != std::string::npos ||
-                                              query.find("Подкаст") != std::string::npos;
-                    payload["query"] = Value::make_str((podcast && !says_podcast) ? "подкаст " + query : query);
-                    if (!track_title.empty()) payload["trackTitle"] = Value::make_str(track_title);
-                    if (!artist.empty()) payload["artist"] = Value::make_str(artist);
-                    payload["openUi"] = Value::make_bool(open_ui);
-                } else {
-                    payload["cmd"] = Value::make_str("music_action");
-                    payload["action"] = Value::make_str("PLAY_LIKED");
-                }
-                send_udp_json(8086, payload.dump(-1));
-
-                MusicPlaybackState cur;
-                uint64_t seen_seq = prev_seq;
-                bool saw_buffering = false;
-                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
-                while (!g_stop.load() && std::chrono::steady_clock::now() < deadline) {
-                    {
-                        std::lock_guard<std::mutex> lk(music_mu);
-                        cur = music_state;
-                    }
-                    if (cur.seq > seen_seq) {
-                        seen_seq = cur.seq;
-                        if (cur.buffering) {
-                            saw_buffering = true;
-                        } else if (!cur.error.empty()) {
-                            break;
-                        } else if (saw_buffering && cur.playing && !cur.title.empty()) {
-                            break;
-                        } else if (!cur.track_id.empty() && cur.track_id != prev_track_id && cur.playing) {
-                            break;
-                        }
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-                }
-                {
-                    std::lock_guard<std::mutex> lk(music_mu);
-                    cur = music_state;
-                }
-
-                bool auth_req = (cur.error.rfind("AUTH_REQUIRED:", 0) == 0);
-                std::string err_clean = cur.error;
-                if (auth_req) {
-                    err_clean = err_clean.substr(strlen("AUTH_REQUIRED:"));
-                    while (!err_clean.empty() && err_clean.front() == ' ') err_clean.erase(err_clean.begin());
-                }
-                bool has_err = !err_clean.empty();
-                res["ok"] = Value::make_bool(!has_err);
-                res["action"] = Value::make_str(act);
-                res["playing"] = Value::make_bool(cur.playing);
-                res["buffering"] = Value::make_bool(cur.buffering);
-                res["source"] = Value::make_str(cur.source_label);
-                res["hasAuth"] = Value::make_bool(cur.has_auth);
-                res["authRequired"] = Value::make_bool(auth_req);
-                if (!cur.track_id.empty()) {
-                    res["trackId"] = Value::make_str(cur.track_id);
-                    res["title"] = Value::make_str(cur.title);
-                    res["artist"] = Value::make_str(cur.artist);
-                    if (!cur.album.empty()) res["album"] = Value::make_str(cur.album);
-                }
-                if (!cur.codec_label.empty()) res["codec"] = Value::make_str(cur.codec_label);
-                if (has_err) res["error"] = Value::make_str(err_clean);
-                if (!auth_req) {
-                    res["stopSession"] = Value::make_bool(true);
-                }
-                return res;
-            }
-
-            std::string player_act;
-            std::string uinput_act;
-            int seek_arg_sec = 0;
-            bool has_seek_arg = false;
-            if (act == "play_pause") {
-                player_act = "PLAY_PAUSE";
-                uinput_act = "play_pause";
-            } else if (act == "play") {
-                player_act = "RESUME";
-                uinput_act = "play_pause";
-            } else if (act == "pause") {
-                player_act = "PAUSE";
-                uinput_act = "play_pause";
-            } else if (act == "stop") {
-                player_act = "STOP";
-                uinput_act = "stop";
-            } else if (act == "next") {
-                player_act = "NEXT";
-                uinput_act = "next";
-            } else if (act == "prev" || act == "previous") {
-                player_act = "PREV";
-                uinput_act = "prev";
-            } else if (act == "seek") {
-                if (const auto* ps = args.get("position_sec")) {
-                    player_act = "SEEK_TO";
-                    seek_arg_sec = std::clamp(ps->as_int(0), 0, 36000);
-                    has_seek_arg = true;
-                } else {
-                    seek_arg_sec = args.get("seconds") ? std::clamp(args.get("seconds")->as_int(0), -600, 600) : 0;
-                    if (seek_arg_sec == 0) {
-                        res["ok"] = Value::make_bool(false);
-                        res["error"] = Value::make_str("seconds or position_sec is required for seek");
-                        return res;
-                    }
-                    player_act = "SEEK_BY";
-                    has_seek_arg = true;
-                }
-            } else if (act == "like") {
-                player_act = "LIKE";
-            } else if (act == "dislike") {
-                player_act = "DISLIKE";
-            } else if (act == "shuffle") {
-                player_act = "SHUFFLE";
-            } else if (act == "shuffle_on") {
-                player_act = "SHUFFLE_ON";
-            } else if (act == "shuffle_off") {
-                player_act = "SHUFFLE_OFF";
-            } else {
-                res["ok"] = Value::make_bool(false);
-                res["error"] = Value::make_str("unknown music action");
-                return res;
-            }
-
-            if (act == "play") {
-                ensure_launcher_service_udp(8086);
-            }
-            if (is_udp_port_bound(8086)) {
-                uint64_t prev_seq = 0;
-                std::string prev_track_id;
-                bool prev_liked = false;
-                {
-                    std::lock_guard<std::mutex> lk(music_mu);
-                    prev_seq = music_state.seq;
-                    prev_track_id = music_state.track_id;
-                    prev_liked = music_state.liked;
-                }
-                Value payload = Value::make_obj();
-                payload["cmd"] = Value::make_str("music_action");
-                payload["action"] = Value::make_str(player_act);
-                if (has_seek_arg) payload["seconds"] = Value::make_int(seek_arg_sec);
-                send_udp_json(8086, payload.dump(-1));
-
-                if (act == "next" || act == "prev" || act == "dislike" || act == "like" ||
-                    act == "shuffle" || act == "shuffle_on" || act == "shuffle_off" || act == "seek") {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(act == "seek" ? 600 : 1600);
-                    MusicPlaybackState cur;
-                    while (!g_stop.load() && std::chrono::steady_clock::now() < deadline) {
-                        {
-                            std::lock_guard<std::mutex> lk(music_mu);
-                            cur = music_state;
-                        }
-                        if (cur.seq > prev_seq) {
-                            if (act == "shuffle" || act == "shuffle_on" || act == "shuffle_off" || act == "seek") {
-                                break;
-                            } else if (act == "like") {
-                                if (cur.liked != prev_liked || !cur.error.empty()) break;
-                            } else if ((!cur.buffering && cur.track_id != prev_track_id) || !cur.error.empty()) {
-                                break;
-                            }
-                        }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(60));
-                    }
-                }
-                MusicPlaybackState snap;
-                {
-                    std::lock_guard<std::mutex> lk(music_mu);
-                    snap = music_state;
-                }
-                bool auth_req = (snap.error.rfind("AUTH_REQUIRED:", 0) == 0);
-                res["ok"] = Value::make_bool(!auth_req);
-                res["backend"] = Value::make_str("native_udp");
-                res["action"] = Value::make_str(act);
-                if (!snap.title.empty()) {
-                    res["title"] = Value::make_str(snap.title);
-                    res["artist"] = Value::make_str(snap.artist);
-                }
-                res["playing"] = Value::make_bool(snap.playing);
-                res["positionMs"] = Value::make_int(snap.position_ms);
-                res["liked"] = Value::make_bool(snap.liked);
-                res["shuffle"] = Value::make_bool(snap.shuffle);
-                if (auth_req) {
-                    res["authRequired"] = Value::make_bool(true);
-                    res["error"] = Value::make_str(snap.error);
-                } else {
-                    if (act == "next" || act == "prev" || act == "previous" || act == "seek") {
-                        res["silent"] = Value::make_bool(true);
-                    }
-                    res["stopSession"] = Value::make_bool(true);
-                }
-                return res;
-            } else if (!uinput_act.empty()) {
-                bool ok = uinput.send_android_action(uinput_act);
-                res["ok"] = Value::make_bool(ok);
-                res["backend"] = Value::make_str("uinput");
-                res["action"] = Value::make_str(act);
-                if (act == "next" || act == "prev" || act == "previous") {
-                    res["silent"] = Value::make_bool(true);
-                }
-                res["stopSession"] = Value::make_bool(true);
-                return res;
-            }
-            res["ok"] = Value::make_bool(false);
-            res["error"] = Value::make_str("player service unavailable");
-            return res;
+            auto result = music_router.execute(routed_args, abort);
+            LOGI("MusicRouter", "action=%s service=%s ok=%d timingMs=%s",
+                 music::str(routed_args, "action").c_str(), music::str(result, "service").c_str(),
+                 music::success(result), music::field(result, "timingMs").dump().c_str());
+            return result;
         }
 
         if (name == "radio_control") {
@@ -4531,8 +4988,19 @@ int main(int argc, char** argv) {
         }
 
         if (plugins.has_tool(name)) {
+            auto route=plugins.music_route_for_tool(name);
+            if (route.is_obj()) {
+                // A direct plugin tool sets a known value. Only a dispatcher
+                // shuffle command may explicitly request a toggle.
+                if (music::str(route, "action") == "shuffle" && !music::field(args, "enabled").is_bool())
+                    return music::error("invalid_shuffle", "Укажите, включить или выключить перемешивание");
+                auto routed = args;
+                routed["service"] = music::field(route, "service");
+                routed["action"] = music::field(route, "action");
+                return music_router.execute(routed, abort);
+            }
             leds.trigger_task_icon("settings", 0, 212, 255, 3200);
-            return plugins.execute_tool(name, args, &g_stop);
+            return plugins.execute_tool(name, args, abort);
         }
 
         res["ok"] = Value::make_bool(false);
@@ -4580,7 +5048,7 @@ int main(int argc, char** argv) {
             er["error"] = json::Value::make_str("recursive plugin tool call blocked");
             return er;
         }
-        return acb.execute_tool(tname, targs);
+        return acb.execute_tool(tname, targs, nullptr);
     };
     pcb.mqtt_publish = [&](const std::string& topic, const std::string& payload, bool retain) -> bool {
         return mqtt.is_connected() && mqtt.publish(topic, payload, retain);
@@ -4913,23 +5381,22 @@ fi
 
     audio.start(
         start_cfg.audio,
-        [&](const int16_t* pcm, size_t count, float rms, bool vqe_input) {
-            // Keyboard dictation owns the microphone while it records (no wake word, no assistant).
+        [&](const int16_t* pcm, size_t count, float rms, bool vqe_input, float raw_rms, float raw_noise) {
+            // Keyboard dictation owns the microphone while recording.
             if (dictation.capturing()) {
                 dictation.feed(pcm, count, rms, audio.processed_noise_level());
                 return;
             }
-            // Runs every 20 ms: read the two routing flags only (copying the whole DaemonConfig,
-            // with its prompts, notes and alarms, 50 times a second was pure overhead).
+            // Only routing flags are needed on this audio callback.
             bool to_assistant = false;
             bool to_wyoming = false;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                to_assistant = cfg.assistant.enabled && cfg.assistant.mode == "gemini";
+                to_assistant = cfg.assistant.enabled && is_voice_mode(cfg.assistant.mode);
                 to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
             }
             if (to_assistant) {
-                assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input);
+                assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input, raw_rms, raw_noise);
             }
             if (to_wyoming) {
                 wyoming.feed_audio_16k(pcm, count, rms);
@@ -5214,6 +5681,8 @@ fi
         public_config["assistant"]["cloudKeySet"] = Value::make_bool(!c.assistant.cloud_api_key.empty());
         public_config["assistant"]["geminiApiKey"] = Value::make_str("");
         public_config["assistant"]["geminiApiKeySet"] = Value::make_bool(!c.assistant.gemini_api_key.empty());
+        public_config["assistant"]["openaiApiKey"] = Value::make_str("");
+        public_config["assistant"]["openaiApiKeySet"] = Value::make_bool(!c.assistant.openai_api_key.empty());
         public_config["mqtt"]["password"] = Value::make_str("");
         public_config["mqtt"]["passwordConfigured"] = Value::make_bool(!c.mqtt.password.empty());
         public_config["mqtt"]["passwordSet"] = Value::make_bool(!c.mqtt.password.empty());
@@ -5416,26 +5885,21 @@ fi
                 using json::Value;
                 Value cap = Value::make_obj();
                 cap["firmwareVersion"] = Value::make_str(kFirmwareVersion);
-                Value voices = Value::make_arr();
-                struct VoiceMeta { const char* id; const char* label; const char* gender; };
-                static constexpr VoiceMeta kVoices[] = {
-                    {"Aoede", "Аойда · мягкий, естественный", "female"},
-                    {"Kore", "Кора · уверенный, тёплый", "female"},
-                    {"Leda", "Леда · звонкий, молодой", "female"},
-                    {"Zephyr", "Зефир · лёгкий, дружелюбный", "female"},
-                    {"Puck", "Пак · живой, энергичный", "male"},
-                    {"Charon", "Харон · глубокий, спокойный", "male"},
-                    {"Fenrir", "Фенрир · выразительный, низкий", "male"},
-                    {"Orus", "Орус · твёрдый, ровный", "male"}
+                auto voice_options = [](const char* provider) {
+                    Value voices = Value::make_arr();
+                    for (const auto& voice : voices_for(provider)) {
+                        Value item = Value::make_obj();
+                        item["id"] = Value::make_str(voice.id);
+                        item["label"] = Value::make_str(voice.label_ru);
+                        item["gender"] = Value::make_str(voice.gender);
+                        voices.push(std::move(item));
+                    }
+                    return voices;
                 };
-                for (const auto& vm : kVoices) {
-                    Value o = Value::make_obj();
-                    o["id"] = Value::make_str(vm.id);
-                    o["label"] = Value::make_str(vm.label);
-                    o["gender"] = Value::make_str(vm.gender);
-                    voices.push(std::move(o));
-                }
-                cap["voices"] = std::move(voices);
+                cap["voices"] = voice_options("gemini");
+                cap["voicesByProvider"] = Value::make_obj();
+                cap["voicesByProvider"]["gemini"] = voice_options("gemini");
+                cap["voicesByProvider"]["openai"] = voice_options("openai");
                 auto make_str_arr = [](std::initializer_list<const char*> items) {
                     Value a = Value::make_arr();
                     for (const char* s : items) a.push(Value::make_str(s));
@@ -5450,7 +5914,18 @@ fi
                 cap["inputActions"] = make_str_arr({"assistant", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "stop_alarm", "vol_up", "vol_down", "none"});
                 return HttpResponse::json(cap.dump(-1));
             }
-            if (req.path == "/api/music/provider" || req.path.rfind("/api/music/spotify/", 0) == 0) {
+            if (req.path == "/api/music/provider" || req.path == "/api/music/services" || req.path == "/api/music/control") {
+                if(req.method=="GET" && req.path!="/api/music/control")
+                    return HttpResponse::json(music_router.catalog(req.path=="/api/music/services").dump());
+                if(req.method!="POST"||req.path=="/api/music/services"||req.body.size()>8192)return HttpResponse::json("{\"error\":\"invalid request\"}",400);
+                // Same-origin browser mutations only; native clients may omit Origin.
+                if(!req.origin.empty()&&req.origin!="http://"+req.host&&req.origin!="https://"+req.host)
+                    return HttpResponse::json("{\"error\":\"origin mismatch\"}",403);
+                json::Value input;if(!json::Parser::parse(req.body,input)||!input.is_obj())return HttpResponse::json("{\"error\":\"invalid json\"}",400);
+                auto result=req.path=="/api/music/provider"?music_router.select(music::str(input,"provider")):music_router.execute(input,&g_stop);
+                return HttpResponse::json(result.dump(),music::success(result)?200:400);
+            }
+            if (req.path.rfind("/api/music/spotify/", 0) == 0) {
                 auto response = spotify_music.handle(req);
                 if (response.status == 200 && req.path == "/api/music/spotify/command") {
                     json::Value input;
@@ -5919,14 +6394,23 @@ fi
                 };
 
                 if (req.path == "/api/plugins/install") {
-                    const auto* mv = v.get("manifest");
-                    if (!mv || !mv->is_obj()) {
-                        return json_err("Передайте JSON-манифест плагина в поле manifest");
-                    }
-                    std::string err;
-                    std::string pid = mv->get("id") ? mv->get("id")->as_str() : "";
-                    if (!plugins.install_from_manifest(*mv, "local://custom", {}, true, err)) {
-                        return json_err(err.empty() ? "Install failed" : err, 400);
+                    std::string err, pid;
+                    bool ok = false;
+                    const auto* url = v.get("url");
+                    const auto* manifest = v.get("manifest");
+                    if (url && manifest) return json_err("Передайте только url или manifest");
+                    if (url) {
+                        if (!url->is_str() || url->as_str().empty()) return json_err("url должен содержать ссылку на JSON-манифест");
+                        const auto* pin = v.get("manifestSha256");
+                        if (pin && !pin->is_str()) return json_err("manifestSha256 должен быть строкой SHA-256");
+                        ok = plugins.install_from_url(url->as_str(), err, &g_stop, pin ? pin->as_str() : "", &pid);
+                    } else if (manifest && manifest->is_obj()) {
+                        pid = manifest->get("id") ? manifest->get("id")->as_str() : "";
+                        ok = plugins.install_from_manifest(*manifest, "local://custom", {}, true, err);
+                    } else return json_err("Передайте url релиза или локальный JSON-манифест в поле manifest");
+                    if (!ok) {
+                        const bool storage_error = err.rfind("Cannot ", 0) == 0 || err.rfind("Atomic ", 0) == 0 || err.rfind("Plugin state ", 0) == 0;
+                        return json_err(err.empty() ? "Install failed" : err, storage_error ? 500 : 400);
                     }
                     json::Value out = json::Value::make_obj();
                     out["ok"] = json::Value::make_bool(true);
@@ -6246,6 +6730,10 @@ fi
                 wyoming.trigger_button_session(dur);
                 return HttpResponse::json("{\"ok\":true}");
             }
+            if (req.method == "GET" && req.path == "/api/assistant/search_sources") {
+                std::lock_guard<std::mutex> lk(search_sources_mu);
+                return HttpResponse::json(latest_search_sources.dump());
+            }
             if (req.method == "POST" && req.path == "/api/assistant/trigger") {
                 std::string reason = "webui";
                 std::string keyword = "stock";
@@ -6354,6 +6842,36 @@ fi
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     c = cfg;
                 }
+                // Backend: explicit "provider", else non-empty OpenAI fields, else the
+                // saved mode, else Gemini (what the pre-OpenAI clients always sent).
+                std::string provider = c.assistant.mode == "openai" ? "openai" : "gemini";
+                std::string oa_key;
+                std::string oa_model = c.assistant.openai_model;
+                std::string oa_proxy;
+                if (v.is_obj()) {
+                    if (const auto* p = v.get("provider"); p && p->is_str() && !trim_ws_copy(p->as_str()).empty()) {
+                        provider = trim_ws_copy(p->as_str());
+                    }
+                    if (const auto* k = v.get("openaiApiKey"); k && k->is_str() && !trim_ws_copy(k->as_str()).empty()) {
+                        oa_key = k->as_str();
+                    }
+                    if (const auto* m = v.get("openaiModel"); m && m->is_str() && !trim_ws_copy(m->as_str()).empty()) {
+                        oa_model = trim_ws_copy(m->as_str());
+                    }
+                    if (const auto* p = v.get("openaiProxyHost"); p && p->is_str()) {
+                        oa_proxy = p->as_str();
+                    }
+                    const bool openai_fields = !oa_key.empty() || v.get("openaiModel") != nullptr;
+                    if (v.get("provider") == nullptr && openai_fields) provider = "openai";
+                }
+                if (provider != "openai" && provider != "gemini") provider = "gemini";
+                if (provider == "openai") {
+                    if (oa_key.empty()) oa_key = c.assistant.openai_api_key;
+                    (void)oa_proxy; // personal relay is not supported in this build (direct route only)
+                    json::Value pr = probe_openai_realtime_json(oa_key, oa_model, c.assistant.openai_voice,
+                                                                c.assistant.openai_transcription);
+                    return HttpResponse::json(pr.dump(-1), 200);
+                }
                 std::string key = c.assistant.gemini_api_key;
                 std::string model = c.assistant.gemini_model.empty() ? std::string("gemini-3.8-live") : c.assistant.gemini_model;
                 std::string proxy = c.assistant.gemini_proxy_host;
@@ -6369,6 +6887,8 @@ fi
                     }
                 }
                 json::Value pr = probe_gemini_live_json(key, model, proxy);
+                pr["provider"] = json::Value::make_str("gemini");
+                pr["kind"] = json::Value::make_str("");
                 return HttpResponse::json(pr.dump(-1), 200);
             }
             if (req.method == "POST" && req.path == "/api/assistant/agent_mode") {
@@ -7636,7 +8156,7 @@ fi
         if(op=="say"){
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                if(!cfg.assistant.enabled||cfg.assistant.mode!="gemini")return false;
+                if(!cfg.assistant.enabled || !is_voice_mode(cfg.assistant.mode))return false;
             }
             if(steady_ms_now()>=speech_ready_until.load())return false;
             return assistant.announce_text(step.get("text")->as_str(),"home");

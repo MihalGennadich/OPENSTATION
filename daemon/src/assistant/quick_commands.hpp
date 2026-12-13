@@ -37,6 +37,7 @@ inline constexpr QuickPhrase kQuickPhrases[] = {
     {"играй", QuickCommand::Play},
     {"продолжай", QuickCommand::Play},
     {"продолжи", QuickCommand::Play},
+    {"продолжить", QuickCommand::Play},
     {"возобнови", QuickCommand::Play},
     {"сними с паузы", QuickCommand::Play},
     {"пауза", QuickCommand::Pause},

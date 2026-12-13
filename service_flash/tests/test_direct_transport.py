@@ -314,6 +314,40 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(p_skip)
         self.assertIsNone(f.resolve_misc_image('none'))
 
+    def test_ti_aliases_resolve_verified_dedicated_image(self):
+        import hashlib
+        paths = []
+        for revision in ('0008ti', '0008_ti'):
+            with self.subTest(revision=revision):
+                path = f.resolve_misc_image(revision)
+                self.assertEqual(os.path.basename(path), 'misc_0008_ti.img')
+                with open(path, 'rb') as image:
+                    data = image.read()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), f.MISC_SHA256['misc_0008_ti.img'])
+                self.assertEqual(len(data), 1048576)
+                self.assertIn(b'setenv aml_dt g12a_s905x2_rev3f;setenv hw_rev 3;', data)
+                self.assertNotIn(b'setenv aml_dt g12a_s905x2_rev35f;', data)
+                paths.append(path)
+        self.assertEqual(paths[0], paths[1])
+
+    def test_ti_missing_or_corrupt_image_never_uses_universal_fallback(self):
+        from pathlib import Path
+        universal = Path(f.resolve_misc_image('auto')).read_bytes()
+        ti = bytearray(Path(f.resolve_misc_image('0008ti')).read_bytes())
+        ti[-1] ^= 1
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, 'misc_universal.img').write_bytes(universal)
+            with patch.object(f, 'SCRIPT_DIR', folder):
+                for revision in ('0008ti', '0008_ti'):
+                    with self.subTest(revision=revision, case='missing'):
+                        with self.assertRaisesRegex(RuntimeError, 'Отсутствует образ misc_0008_ti.img'):
+                            f.resolve_misc_image(revision)
+                Path(folder, 'misc_0008_ti.img').write_bytes(ti)
+                for revision in ('0008ti', '0008_ti'):
+                    with self.subTest(revision=revision, case='corrupt'):
+                        with self.assertRaisesRegex(RuntimeError, 'Контрольная сумма misc_0008_ti.img не совпала'):
+                            f.resolve_misc_image(revision)
+
     def test_bootrom_password_required_aborts_before_bl2_write(self):
         from pyamlboot_local import proto
         class Device:

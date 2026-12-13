@@ -106,6 +106,9 @@ public:
     static std::string sha256_hex_str(const std::string& s);
 
     // Local plugin lifecycle (optional custom local JSON extensions alongside built-ins).
+    bool install_from_url(const std::string& manifest_url, std::string& out_error,
+                          const std::atomic<bool>* abort_req = nullptr,
+                          const std::string& manifest_sha256 = "", std::string* installed_id = nullptr);
     bool install_from_manifest(const json::Value& manifest_obj,
                                const std::string& source_url,
                                const std::map<std::string, std::string>& preloaded_files,
@@ -122,7 +125,9 @@ public:
                            const json::Value& args_obj,
                            const std::atomic<bool>* abort_req = nullptr);
 
-    // Assistant integration helpers (enabled plugins only).
+    // Assistant integration helpers (enabled plugins only)
+    json::Value get_music_services() const;
+    json::Value music_route_for_tool(const std::string& name) const;
     bool has_tool(const std::string& tool_name) const;
     json::Value get_assistant_tool_decls() const;
     std::string get_assistant_prompt_suffix() const;
@@ -178,6 +183,9 @@ private:
         EventHandler handler;
     };
 
+    // Stable per-id lifecycle locks: acquire before mu_; never hold the registry
+    // mutex while waiting for a package or calling a plugin/host callback.
+    std::shared_ptr<std::recursive_mutex> lifecycle_mutex(const std::string& id);
     bool load_state_locked();
     bool save_state_locked() const;
     void prune_legacy_files_locked();
@@ -199,6 +207,8 @@ private:
     bool kv_write_path(const std::string& plugin_id, const json::Value& obj) const;
     static bool url_targets_local(const std::string& url);
 
+    std::mutex lifecycle_registry_mu_;
+    std::map<std::string, std::shared_ptr<std::recursive_mutex>> lifecycle_mutexes_;
     mutable std::mutex mu_;
     std::mutex hook_threads_mu_;
     std::vector<HookWorker> hook_workers_;

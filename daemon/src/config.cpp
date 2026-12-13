@@ -53,6 +53,18 @@ bool is_one_of(const std::string& val, std::initializer_list<const char*> choice
     return false;
 }
 
+bool ascii_ieq(const std::string& a, const char* b) {
+    size_t blen = std::strlen(b);
+    if (a.size() != blen) return false;
+    for (size_t i = 0; i < blen; ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return true;
+}
+
 std::string sanitize_hostname(const std::string& raw) {
     std::string out;
     out.reserve(64);
@@ -284,8 +296,12 @@ void DaemonConfig::sanitize_and_validate() {
         assistant.cloud_workspace.clear();
     if (cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace).empty() ||
         !cloud_chat::valid_key(assistant.cloud_api_key)) assistant.cloud_api_key.clear();
-    if (!is_one_of(assistant.mode, {"gemini", "wyoming", "off"})) {
+    if (!is_one_of(assistant.mode, {"gemini", "openai", "wyoming", "off"})) {
         assistant.mode = "gemini";
+    }
+    if (assistant.mode == "gemini" && assistant.openai_api_key.empty() == false &&
+        assistant.gemini_api_key.empty()) {
+        LOGW("Config", "mode=gemini but only an OpenAI key is set: the config was probably switched by an older launcher");
     }
     {
         auto& nm = assistant.name;
@@ -319,6 +335,73 @@ void DaemonConfig::sanitize_and_validate() {
     }
     if (assistant.voice_name.empty() || assistant.voice_name.size() > 32) {
         assistant.voice_name = "Aoede";
+    }
+    {
+        // Gemini rejects the setup for an unknown voice name, so an id of another
+        // provider (written by a UI that picked the wrong field) must never get through.
+        static const char* const kGeminiVoices[] = {"Aoede", "Kore", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"};
+        std::string canonical;
+        for (const char* v : kGeminiVoices) {
+            if (ascii_ieq(assistant.voice_name, v)) { canonical = v; break; }
+        }
+        if (canonical.empty()) {
+            LOGW("Config", "Unknown Gemini voice '%s', falling back to Aoede", assistant.voice_name.c_str());
+            assistant.voice_name = "Aoede";
+        } else {
+            assistant.voice_name = canonical;
+        }
+    }
+    {
+        // OpenAI key travels in an HTTP header: nothing outside printable ASCII is
+        // ever valid there (CR/LF anywhere would be a header injection).
+        std::string key = assistant.openai_api_key;
+        static const char kBearer[] = "bearer";
+        // "Bearer" followed by any run of whitespace (tab, several spaces) is a pasted prefix.
+        if (key.size() > 6) {
+            bool bearer = true;
+            for (size_t i = 0; i < 6; ++i) {
+                char a = key[i];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (a != kBearer[i]) { bearer = false; break; }
+            }
+            if (bearer) {
+                size_t cut = 6;
+                while (cut < key.size() && std::isspace(static_cast<unsigned char>(key[cut]))) ++cut;
+                key.erase(0, cut);
+            }
+        }
+        std::string clean;
+        clean.reserve(key.size());
+        for (unsigned char uc : key) {
+            if (uc < 0x21 || uc > 0x7E) continue;
+            clean.push_back(static_cast<char>(uc));
+            if (clean.size() >= 256) break;
+        }
+        assistant.openai_api_key = std::move(clean);
+        if (!is_one_of(assistant.voice_barge_in_mode, {"full", "commands", "off"})) {
+            assistant.voice_barge_in_mode = "commands";
+        }
+        if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1"})) {
+            LOGW("Config", "Unknown OpenAI model '%s', falling back to gpt-realtime-2.1-mini", assistant.openai_model.c_str());
+            assistant.openai_model = "gpt-realtime-2.1-mini";
+        }
+        if (!is_one_of(assistant.openai_voice, {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+            assistant.openai_voice = "marin";
+        }
+        if (assistant.openai_proxy_host == "smart-auto") {
+            // Smart DNS only resolves the Gemini endpoint; it is not a route for api.openai.com.
+            LOGW("Config", "openaiProxyHost 'smart-auto' is Gemini-only; ignoring it for OpenAI");
+            assistant.openai_proxy_host.clear();
+        }
+        std::string clean_oa_proxy;
+        clean_oa_proxy.reserve(assistant.openai_proxy_host.size());
+        for (unsigned char uc : assistant.openai_proxy_host) {
+            if (uc <= 0x20 || uc >= 0x7F) continue;
+            clean_oa_proxy.push_back(static_cast<char>(uc));
+            if (clean_oa_proxy.size() >= 128) break;
+        }
+        assistant.openai_proxy_host = std::move(clean_oa_proxy);
+        if (!is_one_of(assistant.openai_turn_mode, {"manual", "server_vad"})) assistant.openai_turn_mode = "manual";
     }
     if (assistant.system_prompt.empty()) {
         assistant.system_prompt = DaemonConfig().assistant.system_prompt;
@@ -543,13 +626,21 @@ json::Value DaemonConfig::to_json() const {
     ast["googleSearch"] = Value::make_bool(assistant.google_search);
     ast["agentMode"] = Value::make_bool(assistant.agent_mode);
     ast["echoGuard"] = Value::make_bool(assistant.echo_guard);
-    ast["freeBargeIn"] = Value::make_bool(assistant.free_barge_in);
+    ast["voiceBargeInMode"] = Value::make_str(assistant.voice_barge_in_mode);
+    ast["voiceBargeIn"] = Value::make_bool(assistant.voice_commands_enabled()); // legacy clients
+    ast["freeBargeIn"] = Value::make_bool(assistant.full_voice_barge_in()); // upstream compatibility view
     ast["quietWhisperReply"] = Value::make_bool(assistant.quiet_whisper_reply);
     ast["speakerRecognition"] = Value::make_bool(assistant.speaker_recognition);
     ast["preRollMs"] = Value::make_int(assistant.pre_roll_ms);
     ast["followUpSec"] = Value::make_int(assistant.follow_up_sec);
     ast["maxSessionSec"] = Value::make_int(assistant.max_session_sec);
     ast["vadSilenceMs"] = Value::make_int(assistant.vad_silence_ms);
+    ast["openaiApiKey"] = Value::make_str(assistant.openai_api_key);
+    ast["openaiModel"] = Value::make_str(assistant.openai_model);
+    ast["openaiVoice"] = Value::make_str(assistant.openai_voice);
+    ast["openaiProxyHost"] = Value::make_str(assistant.openai_proxy_host);
+    ast["openaiTurnMode"] = Value::make_str(assistant.openai_turn_mode);
+    ast["openaiTranscription"] = Value::make_bool(assistant.openai_transcription);
     {
         Value mn = Value::make_arr();
         for (const auto& s : assistant.memory_notes) mn.push(Value::make_str(s));
@@ -709,6 +800,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = au->get("loopbackEnable"); x && x->is_bool()) audio.loopback_enable = x->as_bool();
         if (auto* x = au->get("aecEnable"); x && x->is_bool()) audio.aec_enable = x->as_bool();
         if (auto* x = au->get("nsEnable"); x && x->is_bool()) audio.ns_enable = x->as_bool();
+        if (auto* x = au->get("startupVolume"); x && x->is_num()) audio.startup_volume = x->as_int();
         bool has_mic_sens = false;
         if (auto* x = au->get("micSensitivity"); x && x->is_num()) {
             audio.mic_sensitivity = x->as_int();
@@ -785,13 +877,31 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("googleSearch"); x && x->is_bool()) assistant.google_search = x->as_bool();
         if (auto* x = ast->get("agentMode"); x && x->is_bool()) assistant.agent_mode = x->as_bool();
         if (auto* x = ast->get("echoGuard"); x && x->is_bool()) assistant.echo_guard = x->as_bool();
-        if (auto* x = ast->get("freeBargeIn"); x && x->is_bool()) assistant.free_barge_in = x->as_bool();
+        // An explicit mode wins over the compatibility boolean in saved configs.
+        // Legacy "on" migrates to commands: never silently enable the risky full mode.
+        if (auto* x = ast->get("voiceBargeInMode"); x && x->is_str()) {
+            assistant.voice_barge_in_mode = x->as_str();
+        } else if (auto* legacy = ast->get("voiceBargeIn"); legacy && legacy->is_bool()) {
+            if (!legacy->as_bool()) assistant.voice_barge_in_mode = "off";
+            else if (!assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
+        } else if (auto* legacy = ast->get("freeBargeIn"); legacy && legacy->is_bool()) {
+            // Legacy booleans never opt a saved configuration into full speech interruption.
+            if (!legacy->as_bool() && assistant.full_voice_barge_in()) assistant.voice_barge_in_mode = "commands";
+            else if (legacy->as_bool() && !assistant.voice_commands_enabled()) assistant.voice_barge_in_mode = "commands";
+        }
         if (auto* x = ast->get("quietWhisperReply"); x && x->is_bool()) assistant.quiet_whisper_reply = x->as_bool();
         if (auto* x = ast->get("speakerRecognition"); x && x->is_bool()) assistant.speaker_recognition = x->as_bool();
         if (auto* x = ast->get("preRollMs"); x && x->is_num()) assistant.pre_roll_ms = x->as_int();
         if (auto* x = ast->get("followUpSec"); x && x->is_num()) assistant.follow_up_sec = x->as_int();
         if (auto* x = ast->get("maxSessionSec"); x && x->is_num()) assistant.max_session_sec = x->as_int();
         if (auto* x = ast->get("vadSilenceMs"); x && x->is_num()) assistant.vad_silence_ms = x->as_int();
+        // Empty OpenAI values preserve the stored ones (secrets are masked in status JSON).
+        if (auto* x = ast->get("openaiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.openai_api_key = x->as_str();
+        if (auto* x = ast->get("openaiModel"); x && x->is_str() && !x->as_str().empty()) assistant.openai_model = x->as_str();
+        if (auto* x = ast->get("openaiVoice"); x && x->is_str() && !x->as_str().empty()) assistant.openai_voice = x->as_str();
+        if (auto* x = ast->get("openaiProxyHost"); x && x->is_str()) assistant.openai_proxy_host = x->as_str();
+        if (auto* x = ast->get("openaiTurnMode"); x && x->is_str() && !x->as_str().empty()) assistant.openai_turn_mode = x->as_str();
+        if (auto* x = ast->get("openaiTranscription"); x && x->is_bool()) assistant.openai_transcription = x->as_bool();
         if (auto* mn = ast->get("memoryNotes"); mn && mn->is_arr()) {
             assistant.memory_notes.clear();
             for (const auto& item : mn->arr_val) {

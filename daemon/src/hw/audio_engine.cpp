@@ -28,6 +28,10 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr int kVqeRetrySeconds = 30;
+// VQE capture path: AGC gain ceiling while the speaker is playing (and for this long after the
+// last written frame). The idle gain on this path is ~1.35; the speech gain would be 2.75..3.5.
+constexpr float kVqePlaybackGainCap = 1.7f;
+constexpr int64_t kPlaybackCapTailMs = 300;
 
 bool is_android_boot_completed() {
 #if defined(__ANDROID__)
@@ -136,6 +140,7 @@ struct AAudioApi {
     int32_t (*stream_getSampleRate)(AAudioStream*) = nullptr;
     int32_t (*stream_getChannelCount)(AAudioStream*) = nullptr;
     aaudio_format_t (*stream_getFormat)(AAudioStream*) = nullptr;
+    int64_t (*stream_getFramesRead)(AAudioStream*) = nullptr;
     const char* (*convertResultToText)(aaudio_result_t) = nullptr;
 
     bool load() {
@@ -173,6 +178,7 @@ struct AAudioApi {
             load_sym(stream_getFormat, "AAudioStream_getFormat");
         load_sym(builder_setInputPreset, "AAudioStreamBuilder_setInputPreset", false);
         load_sym(convertResultToText, "AAudio_convertResultToText", false);
+        load_sym(stream_getFramesRead, "AAudioStream_getFramesRead", false);
         return ok;
     }
 
@@ -383,7 +389,9 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
     mono_buf_.reserve(1024);
     combined_buf_.reserve(1040);
     out_batch_buf_.reserve(400);
+    raw_batch_buf_.reserve(400);
     out16k_acc_.reserve(1024);
+    raw16_acc_.reserve(1024);
     out16k_head_ = 0;
 
     bool ok = g_aa.load();
@@ -608,6 +616,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     out_batch_buf_.resize(f16_batch_buf_.size());
     if (cfg_copy.mic_muted || f16_batch_buf_.empty()) {
         std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
+        raw_batch_buf_.assign(f16_batch_buf_.size(), 0.0f);
     } else {
         const size_t n16 = f16_batch_buf_.size();
         for (size_t i = 0; i < n16; ++i) {
@@ -623,6 +632,8 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             }
         }
 
+        // Pre-AGC copy of the block (after HPF/AEC): what the microphone really picked up.
+        raw_batch_buf_.assign(f16_batch_buf_.begin(), f16_batch_buf_.end());
         double raw_sq = 0.0;
         for (size_t i = 0; i < n16; ++i) {
             const float y2 = f16_batch_buf_[i];
@@ -634,6 +645,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         if (cap_warmup_frames_ > 0) {
             --cap_warmup_frames_;
             std::fill(out_batch_buf_.begin(), out_batch_buf_.end(), 0);
+            std::fill(raw_batch_buf_.begin(), raw_batch_buf_.end(), 0.0f);
             if (cap_warmup_frames_ == 1) {
                 agc_noise_floor_ = std::clamp(raw_rms, 18.0f, 350.0f);
             }
@@ -643,9 +655,19 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
             const bool is_vqe = (tracked_ch <= 2);
             const bool pb_tail = is_playback_or_tail_active(600);
             const float min_gain = 0.50f;
-            const float max_gain = is_raw_multi ? (8.0f + sens_norm * 24.0f) :
-                                   is_vqe       ? vqe_max_speech_gain(sens_norm) :
-                                                  (1.8f + sens_norm * 5.0f);
+            float max_gain = is_raw_multi ? (8.0f + sens_norm * 24.0f) :
+                            is_vqe       ? vqe_max_speech_gain(sens_norm) :
+                                           (1.8f + sens_norm * 5.0f);
+            // VQE capture: the hardware AEC leaves a residual of the station's own voice well
+            // above the speech trigger; normalising it to the speech target is what makes the
+            // barge-in gate hear "speech" in every reply. While the speaker is active (and for
+            // the reverb tail) the gain stays near its idle value: a user who really interrupts is
+            // far above the residual in the raw signal and gets the full gain the moment the
+            // reply is cleared.
+            if (is_vqe && (playing_active_.load() ||
+                           (steady_now_ms() - last_playback_end_ms_.load()) < kPlaybackCapTailMs)) {
+                max_gain = std::min(max_gain, kVqePlaybackGainCap);
+            }
             const float target_rms = is_vqe ? (850.0f + sens_norm * 350.0f) :
                                               (1800.0f + sens_norm * 800.0f);
             const float idle_noise_cap = is_vqe ? (60.0f + sens_norm * 40.0f) :
@@ -715,6 +737,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     }
 
     out16k_acc_.insert(out16k_acc_.end(), out_batch_buf_.begin(), out_batch_buf_.end());
+    raw16_acc_.insert(raw16_acc_.end(), raw_batch_buf_.begin(), raw_batch_buf_.end());
 
     // Emit fixed 320-sample (20 ms @ 16 kHz) frames downstream
     bool need_spec = static_cast<bool>(spec_cb_);
@@ -725,12 +748,16 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
 
     while (out16k_acc_.size() - out16k_head_ >= 320) {
         const int16_t* frame16 = out16k_acc_.data() + out16k_head_;
+        const float* frame_raw = raw16_acc_.data() + out16k_head_;
         double sq = 0.0;
+        double raw_sq_frame = 0.0;
         for (size_t i = 0; i < 320; ++i) {
             double v = frame16[i];
             sq += v * v;
+            raw_sq_frame += static_cast<double>(frame_raw[i]) * frame_raw[i];
         }
         float rms = static_cast<float>(std::sqrt(sq / 320.0));
+        float raw_rms = static_cast<float>(std::sqrt(raw_sq_frame / 320.0));
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
             mono_rms_ = mono_rms_ * 0.5f + rms * 0.5f;
@@ -747,7 +774,8 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         }
 
         if (pcm_cb_) {
-            pcm_cb_(frame16, 320, rms, vqe_input);
+            pcm_cb_(frame16, 320, rms, vqe_input, raw_rms,
+                    cfg_copy.mic_muted ? 0.0f : std::clamp(agc_noise_floor_, 15.0f, 1200.0f));
         }
         {
             std::lock_guard<std::mutex> lk(ws_cb_mu_);
@@ -777,9 +805,12 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     size_t rem16 = out16k_acc_.size() - out16k_head_;
     if (rem16 == 0) {
         out16k_acc_.clear();
+        raw16_acc_.clear();
     } else if (out16k_head_ > 0) {
         std::memmove(out16k_acc_.data(), out16k_acc_.data() + out16k_head_, rem16 * sizeof(int16_t));
         out16k_acc_.resize(rem16);
+        std::memmove(raw16_acc_.data(), raw16_acc_.data() + out16k_head_, rem16 * sizeof(float));
+        raw16_acc_.resize(rem16);
     }
     out16k_head_ = 0;
 }
@@ -1128,6 +1159,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     ref48_rem_.clear();
     mono48k_rem_.clear();
     out16k_acc_.clear();
+    raw16_acc_.clear();
     out16k_head_ = 0;
     resamp_phase_ = 0.0;
     ref_resamp_phase_ = 0.0;
@@ -1431,6 +1463,7 @@ void AudioEngine::capture_loop() {
         ref48_rem_.clear();
         mono48k_rem_.clear();
         out16k_acc_.clear();
+        raw16_acc_.clear();
         out16k_head_ = 0;
         resamp_phase_ = 0.0;
         ref_resamp_phase_ = 0.0;
@@ -1534,7 +1567,8 @@ void AudioEngine::set_first_sound_cb(FirstSoundCallback cb) {
     first_sound_cb_ = std::move(cb);
 }
 
-void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels, bool clocked) {
+void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
+                           bool hold, uint32_t hold_id, bool clocked) {
     if (!samples || frame_count == 0 || sample_rate <= 0 || channels <= 0) return;
 
     FirstSoundCallback first_sound;
@@ -1548,6 +1582,8 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     const double ratio = static_cast<double>(sample_rate) / 48000.0;
     const size_t out_frames = static_cast<size_t>(std::ceil(frame_count / ratio));
     PlayChunk chunk;
+    chunk.hold = hold;
+    chunk.hold_id = hold_id; // tagged replies are counted even when hold is off
     chunk.clocked = clocked;
     chunk.samples_48k_stereo.resize(out_frames * 2);
 
@@ -1606,6 +1642,18 @@ void AudioEngine::clear_playback_queue() {
     play_cv_.notify_all();
 }
 
+void AudioEngine::note_hold_written(uint32_t hold_id, size_t frames_48k) {
+    if (hold_id == 0 || frames_48k == 0) return;
+    std::lock_guard<std::mutex> lk(hold_mu_);
+    hold_ledger_.note(hold_id, frames_48k);
+    total_hold_written_48k_.fetch_add(static_cast<uint64_t>(frames_48k));
+}
+
+uint64_t AudioEngine::played_hold_frames_48k(uint32_t hold_id) const {
+    std::lock_guard<std::mutex> lk(hold_mu_);
+    return hold_ledger_.written(hold_id);
+}
+
 bool AudioEngine::is_playback_or_tail_active(int tail_ms) const {
     if (playing_active_.load()) return true;
     int64_t end_ms = last_playback_end_ms_.load();
@@ -1634,6 +1682,20 @@ void AudioEngine::play_wake_chime() {
         pcm[i * 2 + 1] = v;
     }
     play_pcm(pcm.data(), static_cast<size_t>(total), sr, 2);
+}
+
+void AudioEngine::play_quick_command_chime() {
+    // Short acknowledgement, distinct from wake/error; no audio-focus request.
+    const int sr = 48000, frames = sr / 10;
+    std::vector<int16_t> pcm(static_cast<size_t>(frames) * 2);
+    for (int i = 0; i < frames; ++i) {
+        const double envelope = std::min(1.0, i / 240.0) *
+            std::min(1.0, (frames - 1 - i) / 960.0);
+        const double phase = 2.0 * kPi * 1046.5 * i / sr;
+        const auto sample = static_cast<int16_t>(std::sin(phase) * envelope * 5000.0);
+        pcm[i * 2] = pcm[i * 2 + 1] = sample;
+    }
+    play_pcm(pcm.data(), frames, sr, 2);
 }
 
 void AudioEngine::play_error_chime() {
@@ -1969,6 +2031,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         hw_card_index_ = hw_card;
         cards_summary_ = asound_probe.cards_summary;
     }
+    last_frames_read_.store(-1);
     LOGI("AudioEngine", "Playback switched to direct ALSA %s (48000 Hz, 2 ch, fmt=%s, period=%u)",
          opened_dev.c_str(), pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? "S32" : "S16", period);
     playing_active_.store(true);
@@ -1982,35 +2045,41 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     int reference_sum = 0;
     int reference_samples = 0;
 
-    auto write_alsa_period = [&](const int16_t* ptr) -> bool {
-        struct snd_xferi xfer {};
+    // A successful ioctl may accept only part of a period. Count only that prefix.
+    auto write_alsa_period = [&](const int16_t* ptr, uint64_t ep, size_t& written) -> bool {
+        written = 0;
         if (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE) {
-            for (size_t i = 0; i < tx32_buf.size(); ++i) {
+            for (size_t i = 0; i < tx32_buf.size(); ++i)
                 tx32_buf[i] = static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint16_t>(ptr[i])) << 16);
-            }
-            xfer.buf = tx32_buf.data();
-        } else {
-            xfer.buf = const_cast<int16_t*>(ptr);
         }
-        xfer.frames = period;
-        while (true) {
-            if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) == 0) {
-                return true;
+        int recoveries = 0;
+        while (written < period && running_.load() && playback_epoch_.load() == ep) {
+            struct snd_xferi xfer {};
+            xfer.buf = pcm_fmt == SNDRV_PCM_FORMAT_S32_LE
+                ? static_cast<void*>(tx32_buf.data() + written * 2)
+                : static_cast<void*>(const_cast<int16_t*>(ptr + written * 2));
+            xfer.frames = period - written;
+            const int rc = ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer);
+            if (rc == 0 && xfer.result > 0 && static_cast<size_t>(xfer.result) <= period - written) {
+                written += static_cast<size_t>(xfer.result);
+                recoveries = 0;
+                continue;
             }
-            if (errno == EINTR) continue;
-            if (errno == EPIPE || errno == ESTRPIPE) {
-                if (errno == ESTRPIPE) ioctl(fd, SNDRV_PCM_IOCTL_RESUME);
+            const int write_error = rc < 0 ? errno : (xfer.result < 0 ? -xfer.result : EIO);
+            if (write_error == EINTR) continue;
+            if ((write_error == EPIPE || write_error == ESTRPIPE) && recoveries++ == 0) {
+                if (write_error == ESTRPIPE) ioctl(fd, SNDRV_PCM_IOCTL_RESUME);
                 ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
-                if (ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) == 0) {
-                    return true;
-                }
+                continue;
             }
-            LOGW("AudioEngine", "ALSA playback write error: %s", strerror(errno));
+            LOGW("AudioEngine", "ALSA playback write error: %s", strerror(write_error));
             return false;
         }
+        return written == period && running_.load() && playback_epoch_.load() == ep;
     };
 
-    auto write_chunk_alsa = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep) -> bool {
+    auto write_chunk_alsa = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep,
+                                uint32_t hold_id) -> bool {
         size_t total_frames = buf.size() / 2;
         bool need_spec = static_cast<bool>(spec_cb_);
         if (need_spec) {
@@ -2026,24 +2095,27 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
                 std::memcpy(pad_buf.data(), ptr, to_send * 2 * sizeof(int16_t));
                 ptr = pad_buf.data();
             }
-            if (!write_alsa_period(ptr)) {
-                return false;
+            size_t written = 0;
+            const bool complete = write_alsa_period(ptr, ep, written);
+            const size_t real_written = std::min(to_send, written);
+            if (real_written > 0) {
+                emit_playback_metrics_and_ref(buf.data() + off * 2, real_written, need_spec,
+                                              reference_sum, reference_samples, mono16k, playback_reference);
+                off += real_written;
+                last_playback_end_ms_.store(steady_now_ms());
+                if (hold_id) note_hold_written(hold_id, real_written);
             }
-            emit_playback_metrics_and_ref(buf.data() + off * 2, to_send, need_spec,
-                                          reference_sum, reference_samples, mono16k, playback_reference);
-            off += to_send;
-            last_playback_end_ms_.store(steady_now_ms());
+            if (!complete) return false;
         }
         return running_.load() && playback_epoch_.load() == ep;
     };
 
-    PlaybackKeepaliveTracker keepalive;
-    const int period_ms = std::max(1, static_cast<int>((static_cast<uint64_t>(period) * 1000ULL) / 48000ULL));
-    bool ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch);
+    PlaybackStreamClock keepalive;
+    bool ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch, chunk.hold_id);
     if (ok_stream) {
         has_chunk = false;
         chunk_off = 0;
-        keepalive.on_real_audio();
+        keepalive.on_real_audio(steady_now_ms(), chunk.hold);
     }
     while (ok_stream && running_.load() && playback_epoch_.load() == active_epoch) {
         PlayChunk next_c;
@@ -2067,14 +2139,15 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         }
         if (!got_next) {
             chunk.clocked = false;
-            if (keepalive.on_empty_step(period_ms) == PlaybackGapAction::CloseStream) break;
+            if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
             if (keepalive.consume_tail_done_edge()) {
                 playback_rms_.store(0.0f);
                 last_playback_end_ms_.store(steady_now_ms());
                 playing_active_.store(false);
             }
             std::fill(pad_buf.begin(), pad_buf.end(), 0);
-            if (!write_alsa_period(pad_buf.data())) {
+            size_t silence_written = 0;
+            if (!write_alsa_period(pad_buf.data(), active_epoch, silence_written)) {
                 ok_stream = false;
                 break;
             }
@@ -2086,12 +2159,11 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         has_chunk = !chunk.samples_48k_stereo.empty();
         if (!has_chunk) continue;
         playing_active_.store(true);
-        keepalive.on_real_audio();
-        ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch);
+        ok_stream = write_chunk_alsa(chunk.samples_48k_stereo, chunk_off, active_epoch, chunk.hold_id);
         if (ok_stream) {
             has_chunk = false;
             chunk_off = 0;
-            keepalive.on_real_audio();
+            keepalive.on_real_audio(steady_now_ms(), chunk.hold);
         }
     }
 
@@ -2139,6 +2211,22 @@ void AudioEngine::playback_loop() {
             continue;
         }
 
+        // Pre-roll for streamed replies: give the next chunk up to 250 ms to
+        // arrive before the stream opens, so a slow first packet does not
+        // start the reply with a 0.5 s fragment followed by a gap.
+        if (chunk.hold && chunk_off == 0 && chunk_reopens == 0) {
+            std::unique_lock<std::mutex> lk(play_mu_);
+            play_cv_.wait_for(lk, std::chrono::milliseconds(250), [&] {
+                return !running_.load() || !play_q_.empty() ||
+                       playback_epoch_.load() != active_epoch;
+            });
+        }
+
+        if (!running_.load() || playback_epoch_.load() != active_epoch) {
+            has_chunk = false;
+            continue;
+        }
+
         if (!g_aa.handle) {
             last_aaudio_play_err = "libaaudio.so not loaded";
             play_alsa_fallback(chunk, has_chunk, chunk_off, active_epoch, last_aaudio_play_err);
@@ -2159,6 +2247,7 @@ void AudioEngine::playback_loop() {
         g_aa.builder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         g_aa.builder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
 
+        last_frames_read_.store(-1);
         AAudioStream* out_s = nullptr;
         aaudio_result_t r = g_aa.builder_openStream(b, &out_s);
         g_aa.builder_delete(b);
@@ -2218,7 +2307,7 @@ void AudioEngine::playback_loop() {
             return running_.load() && playback_epoch_.load() == ep;
         };
 
-        auto write_chunk = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep, bool& disconnected) -> bool {
+        auto write_chunk = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep, bool& disconnected, uint32_t hold_id) -> bool {
             disconnected = false;
             size_t total_frames = buf.size() / 2;
             bool need_spec = static_cast<bool>(spec_cb_);
@@ -2237,6 +2326,11 @@ void AudioEngine::playback_loop() {
                                               reference_sum, reference_samples, mono16k, playback_reference);
                 off += static_cast<size_t>(wr);
                 last_playback_end_ms_.store(steady_now_ms());
+                if (hold_id) note_hold_written(hold_id, static_cast<size_t>(wr));
+                if (g_aa.stream_getFramesRead) {
+                    const int64_t fr = g_aa.stream_getFramesRead(out_s);
+                    if (fr >= 0) last_frames_read_.store(fr);
+                }
             }
             return running_.load() && playback_epoch_.load() == ep;
         };
@@ -2248,14 +2342,14 @@ void AudioEngine::playback_loop() {
             ? true
             : write_aaudio_silence(kWarmupFrames, active_epoch, disconnected);
         if (ok_stream) {
-            ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected);
+            ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected, chunk.hold_id);
         }
-        PlaybackKeepaliveTracker keepalive;
+        PlaybackStreamClock keepalive;
         if (ok_stream) {
             has_chunk = false;
             chunk_off = 0;
             chunk_reopens = 0;
-            keepalive.on_real_audio();
+            keepalive.on_real_audio(steady_now_ms(), chunk.hold);
         }
         // Drain hardware/AudioFlinger tail cleanly and hold stream warm across chunk gaps without reopening.
         while (ok_stream && running_.load() && playback_epoch_.load() == active_epoch) {
@@ -2280,7 +2374,7 @@ void AudioEngine::playback_loop() {
             }
             if (!got_next) {
                 chunk.clocked = false;
-                if (keepalive.on_empty_step(20) == PlaybackGapAction::CloseStream) break;
+                if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
                 if (keepalive.consume_tail_done_edge()) {
                     playback_rms_.store(0.0f);
                     last_playback_end_ms_.store(steady_now_ms());
@@ -2299,12 +2393,11 @@ void AudioEngine::playback_loop() {
             has_chunk = !chunk.samples_48k_stereo.empty();
             if (!has_chunk) continue;
             playing_active_.store(true);
-            keepalive.on_real_audio();
-            ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected);
+            ok_stream = write_chunk(chunk.samples_48k_stereo, chunk_off, active_epoch, disconnected, chunk.hold_id);
             if (ok_stream) {
                 has_chunk = false;
                 chunk_off = 0;
-                keepalive.on_real_audio();
+                keepalive.on_real_audio(steady_now_ms(), chunk.hold);
             }
         }
 
@@ -2317,6 +2410,7 @@ void AudioEngine::playback_loop() {
             last_playback_end_ms_.store(steady_now_ms());
         }
         playing_active_.store(false);
+        last_frames_read_.store(-1);
         g_aa.stream_requestStop(out_s);
         g_aa.stream_close(out_s);
 

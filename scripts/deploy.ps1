@@ -1943,9 +1943,8 @@ install_apk_safe() {
     case "$out" in
         *Success*) return 0 ;;
         *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*INCONSISTENT_CERTIFICATES*)
-            pm uninstall "$pkg" >/dev/null 2>&1 || true
-            pm install -g -d "$apk"
-            return $?
+            echo "Signature mismatch for $pkg; existing app and settings retained. A verified backup and explicit migration are required."
+            return 1
             ;;
         *)
             return 1

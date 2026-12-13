@@ -1,0 +1,19 @@
+{
+  "old_version": "2.0.1",
+  "new_version": "2.0.2",
+  "fixtures": 16,
+  "asr_transcripts_identical": true,
+  "vad_identical": true,
+  "shared_positive_latency_delta_ms": 0,
+  "before": {
+    "true_positive": 8,
+    "false_positive": 6
+  },
+  "after": {
+    "true_positive": 10,
+    "false_positive": 4
+  },
+  "effective_threshold": 0.2,
+  "keyword_boost": 0.5,
+  "scope": "16 selected synthetic fixtures on the actual Station; not a measured TV/room false-activation rate"
+}

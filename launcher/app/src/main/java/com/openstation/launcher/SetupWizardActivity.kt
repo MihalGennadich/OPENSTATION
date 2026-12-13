@@ -15,6 +15,7 @@ import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -46,6 +47,14 @@ class SetupWizardActivity : Activity() {
         const val EXTRA_MANUAL = "manual"
         const val EXTRA_POST_OTA_VER = "post_ota_version"
         private const val TOTAL_STEPS = 7
+        // Shown under the backend choice while ChatGPT (OpenAI Realtime) is selected.
+        private const val OPENAI_MODE_HINT =
+            "Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing."
+        // Account-risk note of the OpenAI key dialog; the daemon's `providers[].warning` wins.
+        private const val OPENAI_ACCOUNT_RISK =
+            "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск."
+        private const val OPENAI_KEY_PLACEHOLDER = "sk-proj-..."
+        private const val PROVIDER_PATCH_GRACE_MS = 4000L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -107,8 +116,14 @@ class SetupWizardActivity : Activity() {
     private lateinit var tvPersonalityLabel: TextView
     private lateinit var btnStep4WakeToggle: TextView
     private lateinit var btnStep4AgentToggle: TextView
+    private lateinit var llStep4RightCol: LinearLayout
+    private lateinit var llStep4ProviderRow: LinearLayout
+    private lateinit var tvStep4ProviderLabel: TextView
+    private lateinit var tvStep4ProviderHint: TextView
+    private lateinit var llStep4VoiceRow: LinearLayout
     private val namePills = LinkedHashMap<String, TextView>()
     private val wakePills = LinkedHashMap<String, TextView>()
+    private val providerPills = LinkedHashMap<String, TextView>()
     private val voicePills = LinkedHashMap<String, TextView>()
     private val promptPills = LinkedHashMap<String, TextView>()
 
@@ -156,6 +171,22 @@ class SetupWizardActivity : Activity() {
     private var curAvailableWakePhrases: Set<String> = emptySet()
     private var curVoice = "Aoede"
     private var curProxyHost = "ai-pool.comss.one"
+    // Assistant backend: "gemini" / "openai". The backend choice is only offered once the
+    // daemon published `assistant.providers[]`; an empty [curProviders] keeps the Gemini-only flow.
+    private var curProvider = AssistantPersonalities.PROVIDER_GEMINI
+    private var curProviders: List<ProviderOption> = emptyList()
+    private var curVoiceOptions: List<VoiceOption> = emptyList()
+    /** Column width the voice pills were wrapped for (-1 = not wrapped yet). */
+    private var voicePillsWrapLimit = -1
+    /** `assistant.voices[]` of the status and the backend it belongs to (empty = not published). */
+    private var publishedVoices: List<VoiceOption> = emptyList()
+    private var publishedVoiceProvider = ""
+    private var curVoiceGender = ""
+    private var curOpenAiProxyHost = ""
+    /** Last voice the daemon reported per backend, restored when the user switches back. */
+    private val curVoiceByProvider = HashMap<String, String>()
+    /** A backend switch is written asynchronously; polls do not override it until this moment. */
+    private var providerPatchPendingUntilMs = 0L
     private var curWakeEn = true
     private var curKwsReady = false
     private var curKwsDetections = 0
@@ -841,8 +872,25 @@ class SetupWizardActivity : Activity() {
             clipChildren = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        llStep4RightCol = rightCol
         tvAliceHeading = makeScreenTitle("Шаг 4 · Ассистент «Алиса»")
         rightCol.addView(tvAliceHeading)
+
+        // Backend choice (Gemini Live / ChatGPT): hidden until the daemon publishes `providers[]`.
+        tvStep4ProviderLabel = makeSubLabel("Бэкенд ассистента")
+        llStep4ProviderRow = makeChoiceRow()
+        tvStep4ProviderHint = TextView(this).apply {
+            text = OPENAI_MODE_HINT
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 10.5f
+            setPadding(0, dp(2), 0, dp(4))
+            visibility = View.GONE
+        }
+        rightCol.addView(tvStep4ProviderLabel)
+        rightCol.addView(llStep4ProviderRow)
+        rightCol.addView(tvStep4ProviderHint)
+        tvStep4ProviderLabel.visibility = View.GONE
+        llStep4ProviderRow.visibility = View.GONE
 
         rightCol.addView(makeSubLabel("Имя и слово активации · «Алиса»/«Яндекс» — для штатного споттера, остальные — OpenStation KWS"))
         val nameRow = makeChoiceRow()
@@ -874,25 +922,17 @@ class SetupWizardActivity : Activity() {
         }
         rightCol.addView(llStep4WakePhraseRow)
 
-        rightCol.addView(makeSubLabel("Голос (Gemini Live)"))
-        val voiceScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
+        rightCol.addView(makeSubLabel("Голос ассистента"))
+        llStep4VoiceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             clipChildren = false
-            clipToPadding = false
-        }
-        val voiceRow = makeChoiceRow()
-        StationCapabilities.voices.forEach { (id, lbl) ->
-            val p = makeChoicePill(lbl) {
-                curVoice = id
-                LiveOrbState.updateAssistantPersona(curAssistantName, id)
-                pushConfigPatch(JSONObject().put("assistant", JSONObject().put("voiceName", id)), "Голос: $id")
-                syncChoicesHighlight()
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(2)
             }
-            voicePills[id] = p
-            voiceRow.addView(p)
         }
-        voiceScroll.addView(voiceRow)
-        rightCol.addView(voiceScroll)
+        rightCol.addView(llStep4VoiceRow)
+        curVoiceOptions = AssistantPersonalities.geminiWizardVoices
+        renderVoicePills()
 
         tvPersonalityLabel = makeSubLabel("Характер общения")
         rightCol.addView(tvPersonalityLabel)
@@ -922,13 +962,13 @@ class SetupWizardActivity : Activity() {
             }
         }
         actRow.addView(makeActionPill("Ключ", goldHighlight = true) {
-            openGeminiKeyDialog()
+            openApiKeyDialog()
         }.apply {
             SpriteIcons.setStart(this, R.drawable.ic_key, 15, 6, Color.parseColor("#0B0F17"))
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
         })
         actRow.addView(makeActionPill("Проверить") {
-            testGeminiLiveConnection()
+            testAssistantConnection()
         }.apply {
             SpriteIcons.setStart(this, R.drawable.ic_sp_bolt, 15, 6)
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
@@ -1450,6 +1490,10 @@ class SetupWizardActivity : Activity() {
             tv.setTextColor(Color.parseColor(if (sel) "#FFE8C686" else "#E2E8F0"))
         }
         styleMap(voicePills, curVoice)
+        styleMap(providerPills, curProvider)
+        tvStep4ProviderHint.visibility = if (
+            AssistantPersonalities.isOpenAi(curProvider) && tvStep4ProviderLabel.visibility == View.VISIBLE
+        ) View.VISIBLE else View.GONE
         styleMap(promptPills, activePromptPreset)
         styleMap(routePills, curRoute)
         styleMap(eqPills, curEq)
@@ -1519,15 +1563,136 @@ class SetupWizardActivity : Activity() {
         curAssistantName = clean
         val patch = JSONObject().put("name", clean)
         val wantMale = AssistantPersonalities.isLikelyMaleName(clean)
-        val curIsMale = AssistantPersonalities.isMaleVoice(curVoice)
+        val curIsMale = AssistantPersonalities.isMaleVoice(curVoice, curProvider)
         if (wantMale != curIsMale) {
-            curVoice = AssistantPersonalities.defaultVoiceForName(clean)
-            patch.put("voiceName", curVoice)
+            curVoice = AssistantPersonalities.defaultVoiceForName(clean, curProvider)
+            curVoiceGender = genderOfVoice(curVoice)
+            curVoiceByProvider[curProvider] = curVoice
+            // voiceName for Gemini, openaiVoice for ChatGPT — never both.
+            patch.put(AssistantPersonalities.voiceKey(curProvider), curVoice)
         }
-        LiveOrbState.updateAssistantPersona(curAssistantName, curVoice)
+        LiveOrbState.updateAssistantPersona(curAssistantName, curVoice, curVoiceGender)
         pushConfigPatch(JSONObject().put("assistant", patch), "Имя: «$clean»")
         syncChoicesHighlight()
         renderDynamicAssistantTexts()
+    }
+
+    /** Gender the daemon published for a voice of the active catalogue; "" when unknown. */
+    private fun genderOfVoice(voiceId: String): String =
+        curVoiceOptions.firstOrNull { it.id == voiceId }?.gender.orEmpty()
+
+    /** Rebuilds the voice pills of the active backend, wrapped into rows that fit the column. */
+    private fun renderVoicePills() {
+        voicePills.clear()
+        llStep4VoiceRow.removeAllViews()
+        val pills = ArrayList<TextView>()
+        curVoiceOptions.forEach { opt ->
+            val lbl = opt.label.ifBlank { opt.id }
+            val p = makeChoicePill(lbl) {
+                curVoice = opt.id
+                curVoiceGender = opt.gender
+                curVoiceByProvider[curProvider] = opt.id
+                LiveOrbState.updateAssistantPersona(curAssistantName, opt.id, opt.gender)
+                pushConfigPatch(
+                    JSONObject().put("assistant", JSONObject().put(AssistantPersonalities.voiceKey(curProvider), opt.id)),
+                    "Голос: ${opt.id}"
+                )
+                syncChoicesHighlight()
+            }
+            voicePills[opt.id] = p
+            pills.add(p)
+        }
+        addWrappedPills(llStep4VoiceRow, pills)
+    }
+
+    /** Rebuilds the backend pills from `assistant.providers[]` and shows or hides the choice. */
+    private fun renderProviderPills() {
+        providerPills.clear()
+        llStep4ProviderRow.removeAllViews()
+        val show = curProviders.size > 1
+        curProviders.forEach { prov ->
+            val p = makeChoicePill(prov.label.ifBlank { AssistantPersonalities.providerLabel(prov.id) }) {
+                applyProviderChoice(prov.id)
+            }
+            providerPills[prov.id] = p
+            llStep4ProviderRow.addView(p)
+        }
+        tvStep4ProviderLabel.visibility = if (show) View.VISIBLE else View.GONE
+        llStep4ProviderRow.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * Switches the backend: the patch carries `mode` plus the voice key of the new backend
+     * (a Gemini id would otherwise be silently replaced by the daemon's OpenAI default).
+     */
+    private fun applyProviderChoice(providerId: String) {
+        if (providerId == curProvider) return
+        curProvider = providerId
+        tvAliceStatus.tag = null
+        providerPatchPendingUntilMs = SystemClock.uptimeMillis() + PROVIDER_PATCH_GRACE_MS
+        applyVoiceCatalogue(providerId)
+        val restored = curVoiceByProvider[providerId]?.trim().orEmpty()
+        curVoice = if (restored.isNotEmpty() && curVoiceOptions.any { it.id == restored }) restored
+        else AssistantPersonalities.defaultVoiceForName(curAssistantName, providerId)
+        curVoiceGender = genderOfVoice(curVoice)
+        curHasKey = curProviders.firstOrNull { it.id == providerId }?.keySet == true
+        LiveOrbState.updateAssistantProvider(providerId)
+        LiveOrbState.updateAssistantPersona(curAssistantName, curVoice, curVoiceGender)
+        pushConfigPatch(
+            JSONObject().put(
+                "assistant",
+                JSONObject().put("mode", providerId).put(AssistantPersonalities.voiceKey(providerId), curVoice)
+            ),
+            "Бэкенд: ${AssistantPersonalities.providerLabel(providerId)}"
+        )
+        syncChoicesHighlight()
+        renderAliceStatus()
+    }
+
+    /**
+     * Publishes the voice catalogue of [provider] to the pills; nothing changes while the list
+     * is the same (this runs on every status poll).
+     */
+    private fun applyVoiceCatalogue(provider: String) {
+        val published = if (publishedVoiceProvider == provider) publishedVoices else emptyList()
+        val opts = AssistantPersonalities.voicesFor(
+            provider,
+            published,
+            curProviders,
+            AssistantPersonalities.geminiWizardVoices
+        )
+        if (opts == curVoiceOptions) return
+        curVoiceOptions = opts
+        renderVoicePills()
+    }
+
+    /**
+     * Adds [pills] to the vertical [container] in horizontal rows that fit [availablePx];
+     * a single row (the common Gemini case) is laid out exactly as a plain choice row.
+     * Before the wizard column is laid out its width is estimated; [renderPolledStatus] re-wraps
+     * the voice pills once the real width is known.
+     */
+    private fun addWrappedPills(container: LinearLayout, pills: List<TextView>, availablePx: Int = 0) {
+        val limit = when {
+            availablePx > 0 -> availablePx
+            llStep4RightCol.width > 0 -> llStep4RightCol.width
+            else -> resources.displayMetrics.widthPixels - dp(290) - dp(24) - dp(72)
+        }
+        voicePillsWrapLimit = limit
+        var row: LinearLayout? = null
+        var used = 0
+        pills.forEach { p ->
+            p.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+            val margin = (p.layoutParams as? ViewGroup.MarginLayoutParams)?.marginEnd ?: 0
+            val w = p.measuredWidth + margin
+            if (row == null || (used > 0 && used + w > limit)) {
+                row = makeChoiceRow()
+                container.addView(row)
+                used = 0
+            }
+            row!!.addView(p)
+            used += w
+        }
     }
 
     private fun openAssistantNameDialog() {
@@ -1552,39 +1717,82 @@ class SetupWizardActivity : Activity() {
         tvAliceHeading.text = "Шаг 4 · Ассистент «$curAssistantName»"
     }
 
-    private fun openGeminiKeyDialog() {
+    /** Status badge of screen 4; a running probe or its failure stays until the next probe. */
+    private fun renderAliceStatus() {
+        if (tvAliceStatus.tag == "testing" || tvAliceStatus.tag == "test_err") return
+        tvAliceStatus.maxLines = 1
+        val activeWakeLabel = if (
+            (curAssistantName.equals("Алиса", true) || curAssistantName.equals("Alisa", true)) &&
+            curWakeEngine == "stock" &&
+            curWakePhrase == "yandex"
+        ) "Яндекс" else curAssistantName
+        val providerLabel = curProviders.firstOrNull { it.id == curProvider }?.label?.ifBlank { null }
+            ?: AssistantPersonalities.providerLabel(curProvider)
+        when {
+            !curHasKey -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_dot_idle, "Нужен ключ $providerLabel", 10, 6)
+            curKwsReady -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check,
+                "Готова · отклик «$activeWakeLabel»" + if (curStockFallback) " (резерв KWS)" else "", 14, 6)
+            else -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Ключ задан · кнопка Action", 14, 6)
+        }
+        tvAliceStatus.setTextColor(Color.parseColor(if (curHasKey) "#6EE7B7" else "#FDE68A"))
+    }
+
+    /**
+     * API key dialog of the selected backend. The patch carries `mode` of that backend and its
+     * key field (`geminiApiKey` / `openaiApiKey`), so the key alone also selects the backend.
+     */
+    private fun openApiKeyDialog() {
+        val provider = curProvider
+        val isOpenAi = AssistantPersonalities.isOpenAi(provider)
+        val info = curProviders.firstOrNull { it.id == provider }
         val et = EditText(this).apply {
-            hint = "Вставьте ключ Gemini API (AIza... или AQ...)"
+            hint = if (isOpenAi) (info?.keyPlaceholder?.ifBlank { OPENAI_KEY_PLACEHOLDER } ?: OPENAI_KEY_PLACEHOLDER)
+            else "Вставьте ключ Gemini API (AIza... или AQ...)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             setSingleLine(true)
         }
+        val title = if (isOpenAi) "Ключ OpenAI API" else "Ключ Google Gemini Live API"
+        val message = if (isOpenAi) (info?.warning?.ifBlank { OPENAI_ACCOUNT_RISK } ?: OPENAI_ACCOUNT_RISK)
+        else "Удобно вставить через QR-код с экрана Wi-Fi."
         AlertDialog.Builder(this)
-            .setTitle("Ключ Google Gemini Live API")
-            .setMessage("Удобно вставить через QR-код с экрана Wi-Fi.")
+            .setTitle(title)
+            .setMessage(message)
             .setView(et)
             .setPositiveButton("Сохранить и проверить") { _, _ ->
                 val k = et.text?.toString()?.trim() ?: ""
                 if (k.isNotEmpty()) {
                     curHasKey = true
                     pushConfigPatch(
-                        JSONObject().put("assistant", JSONObject().put("enabled", true).put("mode", "gemini").put("geminiApiKey", k)),
+                        JSONObject().put(
+                            "assistant",
+                            JSONObject().put("enabled", true).put("mode", provider)
+                                .put(AssistantPersonalities.apiKeyField(provider), k)
+                        ),
                         "Ключ сохранён, проверяем..."
                     )
-                    handler.postDelayed({ testGeminiLiveConnection(overrideKey = k) }, 300L)
+                    handler.postDelayed({ testAssistantConnection(overrideKey = k) }, 300L)
                 }
             }
             .setNegativeButton("Отмена", null)
             .show()
     }
 
-    private fun testGeminiLiveConnection(overrideKey: String? = null) {
+    /** Probe the selected backend; daemon errors remain visible. */
+    private fun testAssistantConnection(overrideKey: String? = null) {
+        val provider = curProvider
+        val isOpenAi = AssistantPersonalities.isOpenAi(provider)
         tvAliceStatus.tag = "testing"
-        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_hourglass, "Проверка связи Gemini Live...", 14, 6)
+        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_hourglass, "Проверка связи (${AssistantPersonalities.providerLabel(provider)})...", 14, 6)
         tvAliceStatus.setTextColor(Color.parseColor("#E8C686"))
         thread(isDaemon = true) {
             try {
-                val body = JSONObject().put("geminiProxyHost", curProxyHost)
-                if (!overrideKey.isNullOrBlank()) body.put("geminiApiKey", overrideKey)
+                val body = JSONObject().put("provider", provider)
+                if (isOpenAi) {
+                    if (curOpenAiProxyHost.isNotBlank()) body.put("openaiProxyHost", curOpenAiProxyHost)
+                } else {
+                    body.put("geminiProxyHost", curProxyHost)
+                }
+                if (!overrideKey.isNullOrBlank()) body.put(AssistantPersonalities.apiKeyField(provider), overrideKey)
                 val conn = (URL("http://127.0.0.1:8080/api/assistant/test").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
@@ -1599,12 +1807,21 @@ class SetupWizardActivity : Activity() {
                 val ok = j.optBoolean("ok", false)
                 val ms = j.optLong("latencyMs", 0L)
                 val err = j.optString("error", "")
+                val kind = j.optString("kind", "")
                 handler.post {
                     if (ok) {
+                        tvAliceStatus.maxLines = 1
                         tvAliceStatus.tag = "test_ok"
                         SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Связь работает (${ms} мс)", 14, 6)
                         tvAliceStatus.setTextColor(Color.parseColor("#6EE7B7"))
+                    } else if (kind == "geo") {
+                        // The daemon's geo text already explains the region/route situation.
+                        tvAliceStatus.maxLines = 4
+                        tvAliceStatus.tag = "test_err"
+                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, err.ifBlank { "нет ответа" }, 14, 6)
+                        tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
                     } else {
+                        tvAliceStatus.maxLines = 1
                         tvAliceStatus.tag = "test_err"
                         SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка: ${err.ifBlank { "нет ответа" }}", 14, 6)
                         tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
@@ -1612,6 +1829,7 @@ class SetupWizardActivity : Activity() {
                 }
             } catch (t: Throwable) {
                 handler.post {
+                    tvAliceStatus.maxLines = 1
                     tvAliceStatus.tag = "test_err"
                     SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка теста: ${t.message}", 14, 6)
                     tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
@@ -1698,6 +1916,9 @@ class SetupWizardActivity : Activity() {
                     val music = root.optJSONObject("music")
                     val audio = root.optJSONObject("audio")
                     val engine = audio?.optJSONObject("engine")
+                    val providers = AssistantPersonalities.providersFromStatus(ast)
+                    val polledVoices = AssistantPersonalities.voicesFromStatus(ast)
+                    val voiceGender = ast?.optString("voiceGender", "") ?: ""
 
                     val sysMusicSnap = StationAudioService.instance?.musicPlayer?.getSnapshot()
                     val mLoggedIn = sysMusicSnap?.account?.loggedIn ?: (music?.optBoolean("hasAuth", false) ?: false)
@@ -1730,8 +1951,6 @@ class SetupWizardActivity : Activity() {
                         curOtaChangelog = ota?.optString("changelog", "") ?: ""
                         curOtaError = ota?.optString("error", "") ?: ""
 
-                        curHasKey = astCfg?.optBoolean("geminiApiKeySet", false) == true ||
-                            !(astCfg?.optString("geminiApiKey", "") ?: "").isBlank()
                         curAssistantName = (astCfg?.optString("name", "") ?: "").trim().ifEmpty { "Алиса" }
                         curWakePhrase = astCfg?.optString("wakePhrase", "alisa") ?: "alisa"
                         curWakeEngine = ww?.optString("engine", "kws") ?: "kws"
@@ -1745,9 +1964,9 @@ class SetupWizardActivity : Activity() {
                             }
                         }
                         curAvailableWakePhrases = availSet
-                        curVoice = astCfg?.optString("voiceName", "Aoede") ?: "Aoede"
                         curAgentMode = astCfg?.optBoolean("agentMode", ast?.optBoolean("agentMode", true) ?: true) ?: true
                         curProxyHost = astCfg?.optString("geminiProxyHost", "ai-pool.comss.one") ?: "ai-pool.comss.one"
+                        curOpenAiProxyHost = astCfg?.optString("openaiProxyHost", "") ?: ""
                         curWakeEn = astCfg?.optBoolean("wakeWordEnabled", true) ?: true
                         curKwsReady = ww?.optBoolean("ready", false) ?: false
                         curKwsDetections = ww?.optInt("detections", 0) ?: 0
@@ -1765,7 +1984,47 @@ class SetupWizardActivity : Activity() {
                         curMusicUser = mUser
                         curMusicPlus = mPlus
 
-                        LiveOrbState.updateAssistantPersona(curAssistantName, curVoice)
+                        // Backend: the saved mode wins unless the user has just switched it and
+                        // the daemon has not confirmed the patch yet.
+                        val polledProvider = AssistantPersonalities.providerOf(astCfg)
+                        if (polledProvider != curProvider &&
+                            SystemClock.uptimeMillis() >= providerPatchPendingUntilMs
+                        ) {
+                            curProvider = polledProvider
+                        }
+                        // Last voice per backend, to restore it when the user switches back.
+                        for (prov in listOf(AssistantPersonalities.PROVIDER_GEMINI, AssistantPersonalities.PROVIDER_OPENAI)) {
+                            val saved = astCfg?.optString(AssistantPersonalities.voiceKey(prov), "")?.trim().orEmpty()
+                            if (saved.isNotEmpty()) curVoiceByProvider[prov] = saved
+                        }
+                        val providerInfo = providers.firstOrNull { it.id == curProvider }
+                        val keySetField = AssistantPersonalities.keySetField(curProvider)
+                        curHasKey = astCfg?.optBoolean(keySetField, false) == true ||
+                            !(astCfg?.optString(AssistantPersonalities.apiKeyField(curProvider), "") ?: "").isBlank() ||
+                            (astCfg?.has(keySetField) != true && providerInfo?.keySet == true)
+                        val savedVoice = astCfg?.optString(AssistantPersonalities.voiceKey(curProvider), "")?.trim().orEmpty()
+                        curVoice = savedVoice.ifEmpty {
+                            if (AssistantPersonalities.isOpenAi(curProvider)) {
+                                AssistantPersonalities.defaultVoiceForName(curAssistantName, curProvider)
+                            } else "Aoede"
+                        }
+                        curVoiceByProvider[curProvider] = curVoice
+                        if (providers != curProviders) {
+                            curProviders = providers
+                            renderProviderPills()
+                        }
+                        if (polledVoices != publishedVoices || publishedVoiceProvider != polledProvider) {
+                            publishedVoices = polledVoices
+                            publishedVoiceProvider = polledProvider
+                        }
+                        applyVoiceCatalogue(curProvider)
+                        curVoiceGender = genderOfVoice(curVoice)
+
+                        LiveOrbState.updateAssistantProvider(curProvider)
+                        // The daemon's voiceGender belongs to the backend it has saved: right after a
+                        // backend switch in the wizard (grace period) it would name the old voice's gender.
+                        val orbGender = if (polledProvider == curProvider) voiceGender.ifBlank { curVoiceGender } else curVoiceGender
+                        LiveOrbState.updateAssistantPersona(curAssistantName, curVoice, orbGender)
                         activePromptPreset = AssistantPersonalities.keyForPrompt(astCfg?.optString("systemPrompt", "") ?: "")
 
                         renderPolledStatus(postOtaPending)
@@ -1845,25 +2104,11 @@ class SetupWizardActivity : Activity() {
         btnOtaCheck.alpha = if (curOtaBusy) 0.5f else 1f
 
         // Screen 4 Alice
-        if (tvAliceStatus.tag != "testing" && tvAliceStatus.tag != "test_err") {
-            val activeWakeLabel = if (
-                (curAssistantName.equals("Алиса", true) || curAssistantName.equals("Alisa", true)) &&
-                curWakeEngine == "stock" &&
-                curWakePhrase == "yandex"
-            ) "Яндекс" else curAssistantName
-            when {
-                !curHasKey -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_dot_idle, "Нужен ключ Gemini Live", 10, 6)
-                curKwsReady -> SpriteIcons.setBadge(
-                    tvAliceStatus,
-                    R.drawable.ic_sp_check,
-                    "Готова · отклик «$activeWakeLabel»" + if (curStockFallback) " (резерв KWS)" else "",
-                    14,
-                    6
-                )
-                else -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Ключ задан · кнопка Action", 14, 6)
-            }
-            tvAliceStatus.setTextColor(Color.parseColor(if (curHasKey) "#6EE7B7" else "#FDE68A"))
+        // The voice pills were wrapped for an estimated width while the screen was not laid out.
+        if (currentStep == 4 && llStep4RightCol.width > 0 && llStep4RightCol.width != voicePillsWrapLimit) {
+            renderVoicePills()
         }
+        renderAliceStatus()
         waveView.updateTelemetry(curAudioRms, curAudioNoise, curVadSpeech)
         lastKwsDetections = curKwsDetections
 

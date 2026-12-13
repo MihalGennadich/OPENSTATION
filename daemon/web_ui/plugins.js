@@ -5,6 +5,7 @@
   if (!tabEl) return;
 
   let dataState = null;
+  let personaVoiceContext = { ready: false, provider: "", voices: [], profile: {}, voiceName: "" };
   let currentModalPluginId = "";
   let dspPushTimer = null;
   let dspBusy = false;
@@ -691,11 +692,57 @@
     return (p && p.ringColor) ? p.ringColor : "#00d4ff";
   }
 
+  function setPersonaVoiceContext(status) {
+    const ast = status?.assistant || {};
+    const cfg = status?.config?.assistant || {};
+    const provider = ["gemini", "openai"].includes(ast.provider) ? ast.provider : cfg.mode;
+    const entry = (ast.providers || []).find((p) => p.id === provider);
+    const voices = (Array.isArray(ast.voices) && ast.provider === provider ? ast.voices : entry?.voices || [])
+      .filter((v) => v && typeof v.id === "string" && v.id);
+    personaVoiceContext = {
+      ready: ["gemini", "openai"].includes(provider) && voices.length > 0,
+      provider: provider || "", voices,
+      profile: ast.profileOverride || {},
+      voiceName: ast.voiceName || (provider === "openai" ? cfg.openaiVoice : cfg.voiceName) || ""
+    };
+  }
+
+  async function refreshPersonaVoiceContext() {
+    setPersonaVoiceContext(await reqJson("/api/status"));
+    if (!personaVoiceContext.ready) throw new Error("Голоса активного ассистента пока недоступны");
+    return personaVoiceContext;
+  }
+
+  function personaVoiceOptions(pl) {
+    if (personaVoiceContext.ready) return personaVoiceContext.voices.map((v) => ({
+      name: v.id, description: v.label || v.id, male: v.gender === "male"
+    }));
+    const provider = ["gemini", "openai"].includes(personaVoiceContext.provider) ? personaVoiceContext.provider : "gemini";
+    return (Array.isArray(pl.runtime?.voices) ? pl.runtime.voices : [])
+      .filter((v) => (v.provider || "gemini") === provider);
+  }
+
+  function effectivePersonaVoice(name, pl) {
+    const ctx = personaVoiceContext;
+    if (!ctx.ready) return name || "";
+    if (ctx.voices.some((v) => v.id === name)) return name;
+    const profile = ctx.profile;
+    if (profile.active && profile.voiceName === name && ctx.voices.some((v) => v.id === profile.effectiveVoiceName))
+      return profile.effectiveVoiceName;
+    const old = (pl.runtime?.voices || []).find((v) => v.name === name);
+    const gender = old?.male === true ? "male" : "female";
+    const preferred = ctx.provider === "openai"
+      ? (gender === "male" ? "cedar" : "marin")
+      : (gender === "male" ? "Charon" : "Aoede");
+    return (ctx.voices.find((v) => v.id === preferred) || ctx.voices.find((v) => v.gender === gender) || ctx.voices[0]).id;
+  }
+
   function openPersonaBuilder(pl, persona, voices, onSaved) {
     const rt = pl.runtime || {};
-    const base = persona || {
+    const editorProvider = personaVoiceContext.ready ? personaVoiceContext.provider : "";
+    const base = persona ? { ...persona } : {
       id: "custom_" + Date.now().toString(36),
-      name: "", tagline: "", icon: "🙂", voiceName: "Leda", faceStyle: "classic",
+      name: "", tagline: "", icon: "🙂", voiceName: personaVoiceContext.voiceName || "Leda", faceStyle: "classic",
       ringColor: "#00d4ff", speechStyle: "", characterPrompt: "", greeting: "",
       expressiveness: 50, humor: 50, talkativeness: 50, temperature: 0.8, builtin: false
     };
@@ -705,7 +752,8 @@
     modal.className = "pl-persona-modal";
     const female = (voices || []).filter((v) => !v.male);
     const male = (voices || []).filter((v) => v.male);
-    const opt = (v) => `<option value="${esc(v.name)}" ${v.name === base.voiceName ? "selected" : ""}>${esc(v.name)} — ${esc(v.description || "")}</option>`;
+    const selectedVoice = effectivePersonaVoice(base.voiceName, pl);
+    const opt = (v) => `<option value="${esc(v.name)}" ${v.name === selectedVoice ? "selected" : ""}>${esc(v.name)} — ${esc(v.description || "")}</option>`;
     modal.innerHTML = `
       <div class="pl-persona-sheet">
         <div class="pl-persona-sheet-head">
@@ -721,6 +769,7 @@
               <optgroup label="Женские">${female.map(opt).join("")}</optgroup>
               <optgroup label="Мужские">${male.map(opt).join("")}</optgroup>
             </select>
+            <div class="hint">Голоса ${esc(editorProvider || "ассистента")}.${selectedVoice !== base.voiceName ? " Вместо " + esc(base.voiceName) + " выбран совместимый " + esc(selectedVoice) + "." : ""}</div>
           </div>
           <div class="form-row"><label>LED-лицо</label>
             <select class="js-pb-face">${FACES.map((f) => `<option value="${f.id}" ${f.id === base.faceStyle ? "selected" : ""}>${f.label}</option>`).join("")}</select>
@@ -745,6 +794,12 @@
     guardTouchScrollControls(modal);
     const q = (cls) => modal.querySelector(cls);
     const status = q(".js-pb-status");
+    if (editorProvider === "openai") {
+      q(".js-pb-temp").disabled = true;
+      const hint = document.createElement("div"); hint.className = "hint";
+      hint.textContent = "Температура применяется только в Gemini; значение сохранится для этого сервиса.";
+      q(".js-pb-temp").parentElement.appendChild(hint);
+    }
     q(".js-pb-temp").addEventListener("input", (e) => {
       q(".js-pb-temp-out").textContent = Number(e.target.value).toFixed(2);
     });
@@ -769,9 +824,12 @@
       const p = collect();
       if (!p.greeting) return toast("Добавьте приветствие для прослушки", true);
       try {
-        status.textContent = "Проверяю голос…";
+        status.textContent = "Запрашиваю прослушивание…";
+        const ctx = await refreshPersonaVoiceContext();
+        if (ctx.provider !== editorProvider || !ctx.voices.some((v) => v.id === p.voiceName))
+          throw new Error("Сервис ассистента изменился. Откройте редактор заново, чтобы выбрать его голос.");
         await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice: p.voiceName, text: p.greeting } });
-        status.textContent = "Голос " + p.voiceName + " звучит в образе " + (p.name || "персонажа");
+        status.textContent = "Запрошено прослушивание: " + p.voiceName;
       } catch (err) { status.textContent = "Ошибка: " + err.message; }
     });
     q(".js-pb-save").addEventListener("click", async () => {
@@ -781,6 +839,11 @@
       if (!p.greeting) p.greeting = "Привет! Я " + p.name + ".";
       try {
         status.textContent = "Сохраняю…";
+        if (editorProvider) {
+          const ctx = await refreshPersonaVoiceContext();
+          if (ctx.provider !== editorProvider || !ctx.voices.some((v) => v.id === p.voiceName))
+            throw new Error("Сервис ассистента изменился. Откройте редактор заново, чтобы выбрать его голос.");
+        }
         await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "save_persona", args: { persona: p } });
         modal.remove();
         toast("Персонаж «" + p.name + "» включён");
@@ -798,7 +861,9 @@
     const rt = pl.runtime || {};
     const s = pl.settings || {};
     const personas = Array.isArray(rt.personas) ? rt.personas : [];
-    const voices = Array.isArray(rt.voices) ? rt.voices : [];
+    const voices = personaVoiceOptions(pl);
+    const profile = personaVoiceContext.profile || {};
+    const effectiveVoice = profile.active ? (profile.effectiveVoiceName || rt.activeVoice) : personaVoiceContext.voiceName;
     const activeId = rt.activePersona || s.activePersona || "alice_live";
     const card = document.createElement("div");
     card.className = "pl-card persona-studio" + (pl.enabled ? " enabled" : "");
@@ -809,7 +874,7 @@
         <div class="persona-ico" style="box-shadow:0 0 0 2px ${esc(personaColor(p))} inset">${esc(p.icon || "🙂")}</div>
         <div class="persona-name">${esc(p.name)}${p.builtin ? "" : " · свой"}</div>
         <div class="persona-sub">${esc(p.tagline || p.speechStyle || "")}</div>
-        <div class="persona-meta"><span>${esc(p.voiceName)}</span> · <span>${esc(p.faceStyle)}</span></div>
+        <div class="persona-meta"><span>${esc(p.voiceName)}${personaVoiceContext.ready && effectivePersonaVoice(p.voiceName, pl) !== p.voiceName ? " → " + esc(effectivePersonaVoice(p.voiceName, pl)) : ""}</span> · <span>${esc(p.faceStyle)}</span></div>
         <div class="persona-actions">
           <button type="button" class="btn btn-xs js-p-select">Включить</button>
           <button type="button" class="btn btn-xs js-p-preview" title="Прослушать">🔊</button>
@@ -833,7 +898,7 @@
         </label>
       </div>
       <div class="persona-current">
-        <span>Сейчас: <strong>${esc(rt.activeName || "Алиса")}</strong> · голос ${esc(rt.activeVoice || "Leda")} · пауза ${esc(rt.followUpSec ?? 8)} с</span>
+        <span>Сейчас: <strong>${esc(rt.activeName || "Алиса")}</strong> · голос ${esc(effectiveVoice || "—")}${profile.voiceAdapted ? " (адаптирован)" : ""} · пауза ${esc(rt.followUpSec ?? 8)} с</span>
         <span class="pl-tag ${pl.enabled ? "ok" : ""}">${pl.enabled ? "Активна" : "Выключена"}</span>
       </div>
       <div class="persona-grid">${personas.map(chip).join("")}</div>
@@ -856,6 +921,11 @@
         <button type="button" class="btn btn-sm js-p-mem">Сбросить диалог</button>
         <span class="hint" style="margin:0;">Память: ${esc(rt.memoryCount || 0)} реплик</span>
       </div>`;
+
+    if (personaVoiceContext.provider === "openai") {
+      const affective = card.querySelector('[data-toggle="affectiveDialog"]');
+      if (affective) { affective.disabled = true; affective.parentElement.title = "Эта настройка применяется только в Gemini"; }
+    }
 
     const patch = async (settings, quiet) => {
       try {
@@ -898,8 +968,10 @@
       });
       el.querySelector(".js-p-preview")?.addEventListener("click", async () => {
         try {
-          await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice: p?.voiceName, text: p?.greeting } });
-          toast("Прослушивание: " + (p?.voiceName || ""));
+          await refreshPersonaVoiceContext();
+          const voice = effectivePersonaVoice(p?.voiceName, pl);
+          await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice, text: p?.greeting } });
+          toast("Запрошено прослушивание: " + voice + (voice !== p?.voiceName ? " (вместо " + p?.voiceName + ")" : ""));
         } catch (err) { toast(err.message, true); }
       });
       el.querySelector(".js-p-edit")?.addEventListener("click", () => {
@@ -1248,10 +1320,13 @@
     const request = ++refreshRevision;
     const revision = dspRevision;
     try {
-      const data = await reqJson("/api/plugins");
+      const [plugins, status] = await Promise.all([
+        reqJson("/api/plugins"), reqJson("/api/status").catch(() => null)
+      ]);
       if (request !== refreshRevision || revision !== dspRevision || dspBusy || dspPushTimer ||
           (background === true && userIsEditing())) return;
-      dataState = data;
+      dataState = plugins;
+      setPersonaVoiceContext(status);
       render();
       updateAlertsBanner(Array.isArray(dataState.plugins) ? dataState.plugins : []);
     } catch (err) {
@@ -1277,19 +1352,45 @@
   $("btnPlDetailClose")?.addEventListener("click", () => { $("pluginDetailModal").style.display = "none"; });
   $("btnPlDetailCloseFoot")?.addEventListener("click", () => { $("pluginDetailModal").style.display = "none"; });
 
-  $("btnPlInstallJson")?.addEventListener("click", async () => {
-    const raw = ($("plCustomJsonInput")?.value || "").trim();
-    if (!raw) return toast("Вставьте JSON манифест", true);
-    let manifest;
-    try { manifest = JSON.parse(raw); } catch { return toast("Некорректный JSON", true); }
+  let pluginInstallBusy = false;
+  async function installPluginRequest(body) {
+    if (pluginInstallBusy) return;
+    pluginInstallBusy = true;
+    const buttons = [$("btnPlInstallUrl"), $("btnPlInstallJson")].filter(Boolean);
+    buttons.forEach((button) => { button.disabled = true; });
     try {
-      const r = await reqJson("/api/plugins/install", "POST", { manifest });
+      const r = await reqJson("/api/plugins/install", "POST", body);
       toast("Установлен модуль: " + (r.id || "ok"));
       $("pluginImportModal").style.display = "none";
       await refresh();
     } catch (err) {
       toast(err.message, true);
+    } finally {
+      pluginInstallBusy = false;
+      buttons.forEach((button) => { button.disabled = false; });
     }
+  }
+
+  $("btnPlInstallUrl")?.addEventListener("click", async () => {
+    const raw = ($("plManifestUrlInput")?.value || "").trim();
+    let url;
+    try { url = new URL(raw); } catch { return toast("Укажите полный HTTP(S)-адрес plugin.json", true); }
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) {
+      return toast("Нужна HTTP(S)-ссылка без логина, пароля и фрагмента", true);
+    }
+    await installPluginRequest({ url: url.href });
+  });
+
+  $("btnPlInstallJson")?.addEventListener("click", async () => {
+    const raw = ($("plCustomJsonInput")?.value || "").trim();
+    if (!raw) return toast("Вставьте JSON манифест", true);
+    let manifest;
+    try { manifest = JSON.parse(raw); } catch { return toast("Некорректный JSON", true); }
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return toast("Манифест должен быть JSON-объектом", true);
+    if (manifest.files && (!Array.isArray(manifest.files) || manifest.files.length)) {
+      return toast("Для плагина с дополнительными файлами используйте ссылку на plugin.json", true);
+    }
+    await installPluginRequest({ manifest });
   });
 
   $("plModalEnabledSwitch")?.addEventListener("change", async (e) => {

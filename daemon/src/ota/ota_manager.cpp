@@ -685,57 +685,12 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
     }
 
     if (is_sig_mismatch_error(out)) {
-        LOGW("OTA", "Signature mismatch installing %s; trying uninstall + clean install", pkg_name.c_str());
-        int u_rc = -1;
-        std::string u_out;
-        run_shell_capture("/system/bin/pm uninstall " + sh_pkg, 30, u_rc, u_out);
-
-        rc = -1;
-        out.clear();
-        ok = run_shell_capture("/system/bin/pm install --user 0 -g -d " + sh_apk, timeout_sec, rc, out);
-        if (!pm_ok(ok, rc, out) && !is_sig_mismatch_error(out)) {
-            rc = -1;
-            out.clear();
-            ok = run_shell_capture("/system/bin/pm install --user 0 -d " + sh_apk, timeout_sec, rc, out);
-        }
-        if (pm_ok(ok, rc, out)) {
-            ensure_user0(pkg_name);
-            apply_post_install_pkg_setup(pkg_name);
-            return ApkInstallResult::Ok;
-        }
-
-        // System-resident APK (/system/app/OpenStation*) cannot be uninstalled via pm; stage removal + reboot once
-        std::string sys_dir = "/system/app/" + system_app_dir_name;
-        struct stat st {};
-        if (allow_system_replace_reboot && stat(sys_dir.c_str(), &st) == 0) {
-            std::string marker_key = expected_version + ":" + pkg_name;
-            std::string prev_marker;
-            read_file_bytes(kApkRepairRebootMarkerPath, prev_marker, 256);
-            if (prev_marker.find(marker_key) == std::string::npos) {
-                std::string new_marker = prev_marker + marker_key + "\n";
-                write_file_atomic(kApkRepairRebootMarkerPath, new_marker.data(), new_marker.size(), 0644);
-
-                std::string pending_path = std::string(kPendingApksDir) + "/" + pkg_name + ".apk";
-                int src_rc = -1;
-                std::string src_out;
-                std::string prep_cmd =
-                    "mkdir -p " + std::string(kPendingApksDir) + " && "
-                    "cp -f " + sh_apk + " " + escape_sh_single(pending_path) + ".tmp && "
-                    "chmod 644 " + escape_sh_single(pending_path) + ".tmp && "
-                    "mv -f " + escape_sh_single(pending_path) + ".tmp " + escape_sh_single(pending_path) + " && sync";
-                if (run_shell_capture(prep_cmd, 20, src_rc, src_out) && src_rc == 0 &&
-                    OtaManager::compute_file_sha256(pending_path) == OtaManager::compute_file_sha256(apk_path)) {
-                    std::string rm_sys_cmd =
-                        "mount -o rw,remount / 2>/dev/null || mount -o remount,rw /; "
-                        "rm -rf " + escape_sh_single(sys_dir) + " /data/app/*" + pkg_name + "* /data/system/package_cache/* 2>/dev/null || true; "
-                        "sync; "
-                        "mount -o ro,remount / 2>/dev/null || mount -o remount,ro / || true";
-                    run_shell_capture(rm_sys_cmd, 20, src_rc, src_out);
-                    LOGW("OTA", "Staged %s for post-reboot clean install after removing %s", pkg_name.c_str(), sys_dir.c_str());
-                    return ApkInstallResult::NeedsRebootForSystemApp;
-                }
-            }
-        }
+        // A signer change requires an explicit migration with a verified backup.
+        // OTA must never erase private app data to work around Android's check.
+        LOGW("OTA", "Signature mismatch installing %s; existing app and data retained", pkg_name.c_str());
+        out_err = "Подпись обновления отличается. Приложение и настройки сохранены. "
+                  "Требуется установка с прежним ключом или перенос данных из резервной копии.";
+        return ApkInstallResult::Failed;
     }
 
     out_err = out.empty() ? ("pm exit code " + std::to_string(rc)) : out;
@@ -2086,16 +2041,7 @@ fi
         script += "  case \"$PM_OUT\" in\n";
         script += "    *Success*) ;;\n";
         script += "    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*INCONSISTENT_CERTIFICATES*|*\"signatures do not match\"*)\n";
-        script += "      /system/bin/pm uninstall com.openstation.launcher 2>&1 || true\n";
-        script += "      PM_OUT=$(/system/bin/pm install --user 0 -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
-        script += "      echo \"$PM_OUT\"\n";
-        script += "      case \"$PM_OUT\" in\n";
-        script += "        *Success*) ;;\n";
-        script += "        *)\n";
-        script += "          PM_OUT=$(/system/bin/pm install --user 0 -d \"$LAUNCHER_APK\" 2>&1) || true\n";
-        script += "          echo \"$PM_OUT\"\n";
-        script += "          ;;\n";
-        script += "      esac\n";
+        script += "      echo 'Launcher signature mismatch: existing app and data retained; a backed-up migration is required'\n";
         script += "      ;;\n";
         script += "    *)\n";
         script += "      PM_OUT=$(/system/bin/pm install --user 0 -r -d \"$LAUNCHER_APK\" 2>&1) || true\n";

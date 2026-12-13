@@ -1,3 +1,4 @@
+#include "../src/assistant/assistant_voices.hpp"
 #include "../src/plugins/alerts_plugin.hpp"
 #include "../src/plugins/live_personas_plugin.hpp"
 #include "../src/plugins/plugin_manager.hpp"
@@ -6,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <set>
+#include <utility>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -149,7 +152,25 @@ int main() {
         assert(pm.run_action("live-personas", "select", a)["ok"].as_bool(false));
         assert(last_face_style == "classic");
     }
-    assert(rt["voices"].arr_val.size() == 30);
+    // Runtime exposes the complete union; the UI selects its active provider.
+    assert(rt["voices"].arr_val.size() == 40);
+    std::set<std::pair<std::string, std::string>> voice_ids;
+    int gemini_voices = 0, openai_voices = 0;
+    for (const auto& voice : rt["voices"].arr_val) {
+        assert(voice.get("provider") && voice.get("provider")->is_str());
+        assert(voice.get("name") && voice.get("name")->is_str());
+        const auto provider = voice.get("provider")->as_str();
+        const auto name = voice.get("name")->as_str();
+        assert(voice_ids.emplace(provider, name).second);
+        assert(voice_known(provider.c_str(), name));
+        if (provider == "gemini") ++gemini_voices;
+        else if (provider == "openai") ++openai_voices;
+        else assert(false && "unexpected voice provider");
+    }
+    assert(gemini_voices == 30 && openai_voices == 10);
+    assert(voice_ids.count({"openai", "marin"}) == 1);
+    assert(voice_ids.count({"openai", "cedar"}) == 1);
+    assert(voice_ids.count({"gemini", "Algenib"}) == 1);
 
     json::Value args = json::Value::make_obj();
     args["persona"] = json::Value::make_str("кибер демон");

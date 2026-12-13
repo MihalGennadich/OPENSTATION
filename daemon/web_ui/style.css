@@ -1941,6 +1941,9 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   color: #e2e8f0; white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto;
 }
 
+.music-provider-switch { flex-wrap: wrap; }
+#musicPlugin { padding: 18px; margin-bottom: 18px; }
+#musicPlugin .input-send-row { margin-top: 14px; }
 .dsp-studio-card { gap: 16px; }
 .dsp-studio-card.bypassed .dsp-body { opacity: 0.58; filter: saturate(0.65); }
 .dsp-curve-panel {

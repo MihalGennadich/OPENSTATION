@@ -1,5 +1,8 @@
 #include "../src/plugins/live_personas_data.hpp"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -26,13 +29,32 @@ int main() {
     assert(personas::canonical_voice("глубокий") == "Enceladus");
     assert(personas::canonical_voice("несуществующий") == "Leda");
     assert(personas::canonical_voice("несуществующий", "Puck") == "Puck");
+    assert(personas::canonical_voice("MARIN") == "marin");
+    assert(personas::canonical_voice(" cedar ") == "cedar");
+    assert(personas::is_male_voice("cedar") && !personas::is_male_voice("marin"));
+    for (const char* provider : {"gemini", "openai"}) {
+        for (const auto& v : voices_for(provider)) {
+            assert(personas::canonical_voice(v.id) == v.id);
+            assert(personas::is_male_voice(v.id) == voice_is_male(provider, v.id));
+        }
+    }
+    const auto voice_options = personas::voices_json();
+    int gemini_options = 0, openai_options = 0;
+    for (const auto& v : voice_options.arr_val) {
+        const auto provider = v.get("provider")->as_str();
+        assert(voice_known(provider.c_str(), v.get("name")->as_str()));
+        if (provider == "gemini") ++gemini_options;
+        else if (provider == "openai") ++openai_options;
+        else assert(false);
+    }
+    assert(gemini_options == 30 && openai_options == 10);
 
     assert(personas::is_male_voice("Charon"));
     assert(personas::is_male_voice("ALGENIB"));
     assert(!personas::is_male_voice("Leda"));
     assert(!personas::is_male_voice("Sulafat"));
 
-    // Six built-in personas.
+    // Seven built-in personas.
     const auto& builtins = personas::builtin_personas();
     assert(builtins.size() == 7);
     assert(personas::face_scene("symbiote") == "face_symbiote");
@@ -118,6 +140,16 @@ int main() {
     assert(p.expressiveness == 0);
     assert(p.face_style == "cyber_demon");
     assert(!p.builtin);
+    src["voiceName"] = json::Value::make_str("marin");
+    assert(personas::persona_from_json(src, p, err) && p.voice_name == "marin");
+    const auto saved = personas::persona_to_json(p);
+    assert(saved.get("voiceName")->as_str() == "marin");
+    personas::Persona loaded;
+    assert(personas::persona_from_json(saved, loaded, err) && loaded.voice_name == "marin");
+    src["voiceName"] = json::Value::make_str("unknown-voice-id");
+    assert(!personas::persona_from_json(src, p, err) && !err.empty());
+    // Preview fallback is the explicit request, never a different valid female voice.
+    assert(personas::canonical_voice("unknown-voice-id", "unknown-voice-id") == "unknown-voice-id");
 
     json::Value bad;
     assert(json::Parser::parse(R"JSON({"id":"Bad Id","name":"X"})JSON", bad));
